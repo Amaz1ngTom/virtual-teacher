@@ -40,12 +40,16 @@ class Settings:
     qwen_api_key: str
     qwen_base_url: str
     qwen_model: str
+    qwen_router_model: str
+    qwen_web_model: str
     llm_debug: bool
     llm_log_dir: Path
     tts_mode: str
     qwen_tts_base_url: str
     qwen_tts_model: str
     qwen_tts_voice: str
+    qwen_tts_nurse_voice: str
+    qwen_tts_jiangnan_voice: str
     qwen_tts_optimize_instructions: bool
     tts_output_dir: Path
     float_worker_url: str
@@ -120,6 +124,10 @@ class Settings:
             qwen_api_key=api_key,
             qwen_base_url=base_url,
             qwen_model=os.getenv("VT_QWEN_MODEL", "qwen3.7-flash").strip(),
+            qwen_router_model=os.getenv(
+                "VT_QWEN_ROUTER_MODEL", "qwen-flash"
+            ).strip(),
+            qwen_web_model=os.getenv("VT_QWEN_WEB_MODEL", "qwen-flash").strip(),
             llm_debug=os.getenv("VT_LLM_DEBUG", "false").strip().lower()
             in {"1", "true", "yes", "on"},
             llm_log_dir=configured_path("VT_LLM_LOG_DIR", "logs"),
@@ -129,6 +137,12 @@ class Settings:
                 "VT_QWEN_TTS_MODEL", "qwen3-tts-instruct-flash"
             ).strip(),
             qwen_tts_voice=os.getenv("VT_QWEN_TTS_VOICE", "Cherry").strip(),
+            qwen_tts_nurse_voice=os.getenv(
+                "VT_QWEN_TTS_NURSE_VOICE", "Serena"
+            ).strip(),
+            qwen_tts_jiangnan_voice=os.getenv(
+                "VT_QWEN_TTS_JIANGNAN_VOICE", "Maia"
+            ).strip(),
             qwen_tts_optimize_instructions=os.getenv(
                 "VT_QWEN_TTS_OPTIMIZE_INSTRUCTIONS", "false"
             ).strip().lower()

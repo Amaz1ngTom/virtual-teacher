@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import queue
 import sys
@@ -27,6 +28,12 @@ SUPPORTED_EMOTIONS = {
     "neutral",
     "sad",
     "surprise",
+}
+
+REFERENCE_IMAGE_TYPES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
 }
 
 
@@ -188,6 +195,10 @@ class FloatWorkerRuntime:
                 self.config.runtime_dir
                 or (self.config.output_dir.parent / ".runtime")
             ),
+            "capabilities": {
+                "reference_image_upload": True,
+                "audio_upload": True,
+            },
         }
 
     def _load_model(self) -> None:
@@ -253,9 +264,11 @@ class FloatWorkerRuntime:
         audio_roots = list(self.config.audio_roots)
         audio_roots.append(self.config.resolved_upload_dir)
         audio_path = self._validated_file(request.audio_path, audio_roots, "audio_path")
+        reference_roots = list(self.config.reference_roots)
+        reference_roots.append(self.config.resolved_upload_dir)
         reference_image = self._validated_file(
             request.reference_image or str(self.config.default_reference_image),
-            self.config.reference_roots,
+            reference_roots,
             "reference_image",
         )
         job = RenderJob(
@@ -287,6 +300,7 @@ class FloatWorkerRuntime:
         a_cfg_scale: float = 2.0,
         e_cfg_scale: float = 1.0,
         no_crop: bool = False,
+        reference_image: Optional[str] = None,
     ) -> RenderJob:
         if self.state != "ready":
             raise RuntimeError("FLOAT worker is not ready (status={})".format(self.state))
@@ -307,6 +321,7 @@ class FloatWorkerRuntime:
             return self.submit(
                 RenderRequest(
                     audio_path=str(audio_path),
+                    reference_image=reference_image,
                     emotion=emotion,
                     nfe=nfe,
                     seed=seed,
@@ -319,6 +334,48 @@ class FloatWorkerRuntime:
         except Exception:
             audio_path.unlink(missing_ok=True)
             raise
+
+    def store_reference_image(self, image: bytes, content_type: str) -> Dict[str, str]:
+        suffix = REFERENCE_IMAGE_TYPES.get(content_type)
+        if suffix is None:
+            raise ValueError("Reference image must be PNG, JPEG or WebP")
+        if len(image) < 64:
+            raise ValueError("Uploaded reference image is empty or too small")
+        if len(image) > self.config.max_upload_bytes:
+            raise ValueError(
+                "Uploaded reference image exceeds {} bytes".format(
+                    self.config.max_upload_bytes
+                )
+            )
+        if content_type == "image/png" and not image.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("Uploaded reference image is not a valid PNG")
+        if content_type == "image/jpeg" and not image.startswith(b"\xff\xd8\xff"):
+            raise ValueError("Uploaded reference image is not a valid JPEG")
+        if content_type == "image/webp" and not (
+            image.startswith(b"RIFF") and image[8:12] == b"WEBP"
+        ):
+            raise ValueError("Uploaded reference image is not a valid WebP")
+        reference_id = hashlib.sha256(image).hexdigest()[:24]
+        upload_dir = self.config.resolved_upload_dir.resolve()
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        path = (upload_dir / "reference-{}{}".format(reference_id, suffix)).resolve()
+        if not path.is_file():
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_bytes(image)
+            temporary.replace(path)
+        return {"reference_id": reference_id, "reference_image": str(path)}
+
+    def reference_image_path(self, reference_id: str) -> Optional[Path]:
+        if len(reference_id) != 24 or any(
+            char not in "0123456789abcdef" for char in reference_id
+        ):
+            raise ValueError("Invalid reference image id")
+        upload_dir = self.config.resolved_upload_dir.resolve()
+        for suffix in REFERENCE_IMAGE_TYPES.values():
+            path = (upload_dir / "reference-{}{}".format(reference_id, suffix)).resolve()
+            if path.is_file():
+                return path
+        return None
 
     def get_job(self, job_id: str) -> Optional[RenderJob]:
         with self._jobs_lock:
@@ -405,7 +462,7 @@ def create_app(runtime: FloatWorkerRuntime) -> FastAPI:
         yield
         runtime.shutdown()
 
-    app = FastAPI(title="FLOAT GPU Worker", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="FLOAT GPU Worker", version="0.2.0", lifespan=lifespan)
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -429,6 +486,7 @@ def create_app(runtime: FloatWorkerRuntime) -> FastAPI:
         a_cfg_scale: float = Query(default=2.0, ge=0.0, le=10.0),
         e_cfg_scale: float = Query(default=1.0, ge=0.0, le=10.0),
         no_crop: bool = False,
+        reference_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         content_length = request.headers.get("content-length", "")
         if content_length.isdigit() and int(content_length) > runtime.config.max_upload_bytes:
@@ -443,6 +501,12 @@ def create_app(runtime: FloatWorkerRuntime) -> FastAPI:
                 raise HTTPException(status_code=413, detail="Uploaded WAV is too large")
         audio = bytes(audio_buffer)
         try:
+            reference_image = None
+            if reference_id:
+                reference_path = runtime.reference_image_path(reference_id)
+                if reference_path is None:
+                    raise ValueError("Uploaded reference image was not found")
+                reference_image = str(reference_path)
             return asdict(
                 runtime.submit_uploaded_audio(
                     audio,
@@ -452,12 +516,29 @@ def create_app(runtime: FloatWorkerRuntime) -> FastAPI:
                     a_cfg_scale=a_cfg_scale,
                     e_cfg_scale=e_cfg_scale,
                     no_crop=no_crop,
+                    reference_image=reference_image,
                 )
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.post("/v1/reference-images", status_code=201)
+    async def upload_reference_image(request: Request) -> Dict[str, str]:
+        content_type = request.headers.get("content-type", "").split(";", 1)[0]
+        content_length = request.headers.get("content-length", "")
+        if content_length.isdigit() and int(content_length) > runtime.config.max_upload_bytes:
+            raise HTTPException(status_code=413, detail="Reference image is too large")
+        image_buffer = bytearray()
+        async for chunk in request.stream():
+            image_buffer.extend(chunk)
+            if len(image_buffer) > runtime.config.max_upload_bytes:
+                raise HTTPException(status_code=413, detail="Reference image is too large")
+        try:
+            return runtime.store_reference_image(bytes(image_buffer), content_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/v1/jobs/{job_id}")
     def get_job(job_id: str) -> Dict[str, Any]:

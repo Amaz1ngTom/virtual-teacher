@@ -16,10 +16,58 @@ interface Message {
 }
 
 interface RAGSource {
-  page_number: number
-  chapter_title: string
-  score: number
-  snippet: string
+  page_number?: number
+  chapter_title?: string
+  score?: number
+  snippet?: string
+  title?: string
+  url?: string
+  source_type?: 'web'
+}
+
+interface PersonaOption {
+  persona_id: string
+  name: string
+  title: string
+  scene: string
+  description: string
+  greeting: string
+  accent: string
+  reference_image_url: string
+  idle_video_url: string
+  web_search_available: boolean
+  web_search_default: boolean
+  allowed_web_domains: string[]
+  safety_notice: string
+  suggested_questions: string[]
+  requires_knowledge_base: boolean
+  knowledge_base_keywords: string[]
+  default_knowledge_base_id: string
+  built_in: boolean
+}
+
+interface NewPersonaDraft {
+  persona_id: string
+  name: string
+  title: string
+  scene: string
+  description: string
+  greeting: string
+  system_prompt: string
+  accent: string
+  allowed_web_domains: string
+  web_search_default: boolean
+  safety_notice: string
+  tts_instruction: string
+}
+
+interface KnowledgeBaseOption {
+  knowledge_base_id: string
+  title: string
+  description: string
+  indexed: boolean
+  backend: string
+  persona_ids: string[]
 }
 
 interface RAGStatus {
@@ -44,12 +92,14 @@ interface ConversationSummary {
   created_at: string
   updated_at: string
   message_count: number
+  persona_id?: string
 }
 
 interface ConversationDetail {
   thread_id: string
   title: string
   lesson_id: string
+  persona_id?: string
   created_at: string
   updated_at: string
   teaching_state: TeachingState | null
@@ -88,6 +138,8 @@ type LessonAction = 'user' | 'start' | 'advance' | 'answer' | 'question'
   | 'dynamic_start' | 'dynamic_advance' | 'dynamic_stop'
 type PendingTurnKind = 'user' | 'auto'
 type CourseBuilderView = 'library' | 'editor'
+type InteractionView = 'dialogue' | 'script'
+type VideoGenerationMode = 'on_demand' | 'automatic'
 
 interface VideoJob {
   job_id: string
@@ -111,10 +163,14 @@ interface ChatResult {
   media_error?: string | null
   sources?: RAGSource[]
   retrieval?: {
-    used: boolean
-    indexed: boolean
-    backend: string
-    import_id: string
+    used?: boolean
+    indexed?: boolean
+    backend?: string
+    import_id?: string
+    agent_route?: 'direct' | 'local_rag' | 'official_web' | 'rag_and_web'
+    agent_route_reason?: string
+    agent_route_source?: 'rule' | 'model' | 'fallback'
+    agent_route_confidence?: number
   } | null
 }
 
@@ -130,6 +186,7 @@ interface MediaSegment {
 }
 
 interface PipelineTimings {
+  router_ms?: number
   graph_ms?: number
   tts_ms?: number
   float_submit_ms?: number
@@ -148,6 +205,13 @@ interface MediaRetryPayload {
   text: string
   emotion: string
   speechRate: number
+}
+
+interface VideoExportResult {
+  export_id: string
+  video_url: string
+  filename: string
+  segment_count: number
 }
 
 interface CourseImportPreview {
@@ -312,6 +376,21 @@ const defaultCourseOptions: CourseOption[] = [
   { lesson_id: 'python-basics', title: 'Python 变量 · 互动练习', mode: 'interactive', built_in: true, section_total: 3 },
 ]
 
+const emptyPersonaDraft = (): NewPersonaDraft => ({
+  persona_id: '',
+  name: '',
+  title: '智能讲解员',
+  scene: '',
+  description: '',
+  greeting: '你好，我是你的智能讲解助手。请问有什么可以帮你？',
+  system_prompt: '你是一个专业、可靠的智能讲解助手。优先依据用户选择的知识库回答；涉及最新信息时使用联网检索，并明确资料来源与不确定性。',
+  accent: '#315f55',
+  allowed_web_domains: '',
+  web_search_default: false,
+  safety_notice: '',
+  tts_instruction: '使用自然、清晰、友好的讲解口吻。',
+})
+
 const createId = () =>
   typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
@@ -390,7 +469,11 @@ function App() {
   const [input, setInput] = useState('')
   const [threadId, setThreadId] = useState<string | null>(null)
   const [lessonId, setLessonId] = useState('default')
-  const [renderVideo, setRenderVideo] = useState(true)
+  const [personas, setPersonas] = useState<PersonaOption[]>([])
+  const [personaId, setPersonaId] = useState('teacher')
+  const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseOption[]>([])
+  const [enableWebSearch, setEnableWebSearch] = useState(false)
+  const [videoMode, setVideoMode] = useState<VideoGenerationMode>('on_demand')
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [talkVideoVisible, setTalkVideoVisible] = useState(false)
   const [videoSegments, setVideoSegments] = useState<MediaSegment[]>([])
@@ -412,8 +495,20 @@ function App() {
   const [mediaError, setMediaError] = useState('')
   const [mediaRetry, setMediaRetry] = useState<MediaRetryPayload | null>(null)
   const [showPerformance, setShowPerformance] = useState(false)
+  const [interactionView, setInteractionView] = useState<InteractionView>('dialogue')
+  const [scriptText, setScriptText] = useState('')
+  const [scriptEmotion, setScriptEmotion] = useState('neutral')
+  const [scriptSpeechRate, setScriptSpeechRate] = useState(1)
+  const [exportLoading, setExportLoading] = useState(false)
+  const [exportError, setExportError] = useState('')
+  const [videoExport, setVideoExport] = useState<VideoExportResult | null>(null)
   const [showCourseImport, setShowCourseImport] = useState(false)
   const [showCourseManager, setShowCourseManager] = useState(false)
+  const [showPersonaCreator, setShowPersonaCreator] = useState(false)
+  const [personaDraft, setPersonaDraft] = useState<NewPersonaDraft>(emptyPersonaDraft())
+  const [personaAvatar, setPersonaAvatar] = useState<File | null>(null)
+  const [personaCreateLoading, setPersonaCreateLoading] = useState(false)
+  const [personaCreateError, setPersonaCreateError] = useState('')
   const [courseProjects, setCourseProjects] = useState<CourseProject[]>([])
   const [courseManagerLoading, setCourseManagerLoading] = useState(false)
   const [courseManagerError, setCourseManagerError] = useState('')
@@ -464,9 +559,20 @@ function App() {
   const pendingTurnKindRef = useRef<PendingTurnKind | null>(null)
   const dynamicAutoRunRef = useRef(false)
   const completedFloatJobsRef = useRef(new Set<string>())
+  const selectedMessageTextRef = useRef('')
   const [userId] = useState(getOrCreateUserId)
   const busy = !['idle', 'error'].includes(stage) || speechBusy
-  const videoEnabled = renderVideo && worker === 'online'
+  const videoEnabled = videoMode === 'automatic' && worker === 'online'
+  const activePersona = personas.find((persona) => persona.persona_id === personaId)
+  const personaName = activePersona?.name || '林老师'
+  const personaTitle = activePersona?.title || '虚拟教师'
+  const personaReference = activePersona?.reference_image_url || '/v1/avatar/reference'
+  const personaIdleVideo = activePersona?.idle_video_url || '/v1/avatar/idle'
+  const activeSceneKnowledge = knowledgeBases.filter(
+    (knowledge) => knowledge.persona_ids?.includes(personaId),
+  )
+  const sceneKnowledgeName = `${activePersona?.scene || personaName}知识库`
+  const knowledgeOnlyMode = personaId !== 'teacher'
   const selectedCourse = courseOptions.find((course) => course.lesson_id === lessonId)
   const blueprintCoveredPages = courseBlueprint
     ? Array.from(new Set(courseBlueprint.lessons.flatMap((lesson) => [
@@ -512,6 +618,12 @@ function App() {
     dynamicAutoRunRef.current = dynamicAutoRun
   }, [dynamicAutoRun])
 
+  useEffect(() => {
+    if (worker === 'offline' && videoMode === 'automatic') {
+      setVideoMode('on_demand')
+    }
+  }, [videoMode, worker])
+
   const clearPreparedVideos = () => {
     preloadedVideosRef.current.forEach((video) => {
       video.pause()
@@ -530,6 +642,12 @@ function App() {
       video.load()
     })
     pendingPreloadedVideosRef.current.clear()
+  }
+
+  const clearVideoExport = () => {
+    setVideoExport(null)
+    setExportError('')
+    setExportLoading(false)
   }
 
   const preloadVideo = (
@@ -638,6 +756,7 @@ function App() {
     setMediaError('')
     setMediaRetry(null)
     setPipelineTimings(null)
+    clearVideoExport()
     completedFloatJobsRef.current.clear()
     pendingTurnPromiseRef.current = null
     pendingTurnKindRef.current = null
@@ -681,6 +800,113 @@ function App() {
     }
   }
 
+  const refreshPlatformOptions = async () => {
+    try {
+      const [personaResponse, knowledgeResponse] = await Promise.all([
+        fetch('/v1/personas'),
+        fetch('/v1/knowledge-bases'),
+      ])
+      if (personaResponse.ok) {
+        const payload = (await personaResponse.json()) as { personas: PersonaOption[] }
+        setPersonas(payload.personas)
+      }
+      if (knowledgeResponse.ok) {
+        const payload = (await knowledgeResponse.json()) as { knowledge_bases: KnowledgeBaseOption[] }
+        setKnowledgeBases(payload.knowledge_bases)
+      }
+    } catch {
+      // Role templates are an enhancement; keep the original teacher UI usable.
+    }
+  }
+
+  const createCustomPersona = async () => {
+    if (personaCreateLoading || !personaAvatar) return
+    setPersonaCreateLoading(true)
+    setPersonaCreateError('')
+    let createdId = ''
+    try {
+      const response = await fetch('/v1/personas', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...personaDraft,
+          allowed_web_domains: personaDraft.allowed_web_domains
+            .split(/[，,\s]+/)
+            .map((value) => value.trim())
+            .filter(Boolean),
+          suggested_questions: [],
+        }),
+      })
+      if (!response.ok) throw new Error(await responseError(response))
+      const created = (await response.json()) as PersonaOption
+      createdId = created.persona_id
+      const imageParams = new URLSearchParams({ filename: personaAvatar.name })
+      const avatarResponse = await fetch(
+        `/v1/personas/${encodeURIComponent(created.persona_id)}/avatar/reference?${imageParams.toString()}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': personaAvatar.type || 'application/octet-stream' },
+          body: personaAvatar,
+        },
+      )
+      if (!avatarResponse.ok) throw new Error(await responseError(avatarResponse))
+      await refreshPlatformOptions()
+      setPersonaId(created.persona_id)
+      setLessonId('default')
+      lessonIdRef.current = 'default'
+      setEnableWebSearch(created.web_search_default)
+      resetConversation('default')
+      setMessages([{
+        id: createId(), role: 'assistant', text: created.greeting, time: now(), emotion: 'happy',
+      }])
+      setIdleVideoAvailable(true)
+      setConversationLocation(null)
+      setPersonaDraft(emptyPersonaDraft())
+      setPersonaAvatar(null)
+      setShowPersonaCreator(false)
+    } catch (caught) {
+      if (createdId) {
+        await fetch(`/v1/personas/${encodeURIComponent(createdId)}`, { method: 'DELETE' }).catch(() => undefined)
+      }
+      setPersonaCreateError(caught instanceof Error ? caught.message : '新增场景失败')
+    } finally {
+      setPersonaCreateLoading(false)
+    }
+  }
+
+  const removeSceneKnowledge = async (knowledge: KnowledgeBaseOption) => {
+    if (busy || !window.confirm(`从“${activePersona?.scene || '当前场景'}”移除资料“${knowledge.title}”？\n原PDF和索引仍保存在本机，不影响其他场景。`)) return
+    setCourseImportError('')
+    try {
+      const response = await fetch(
+        `/v1/personas/${encodeURIComponent(personaId)}/knowledge-bases/${encodeURIComponent(knowledge.knowledge_base_id)}`,
+        { method: 'DELETE' },
+      )
+      if (!response.ok) throw new Error(await responseError(response))
+      await refreshPlatformOptions()
+      setCoursePublishNotice(`已从当前场景知识库移除“${knowledge.title}”。`)
+    } catch (caught) {
+      setCourseImportError(caught instanceof Error ? caught.message : '移除资料失败')
+    }
+  }
+
+  const deleteCurrentPersona = async () => {
+    if (!activePersona || activePersona.built_in || busy) return
+    if (!window.confirm(`删除自定义场景“${activePersona.scene}”？\n场景配置和人物形象会删除，原PDF资料与索引会保留。`)) return
+    setHistoryError('')
+    try {
+      const response = await fetch(`/v1/personas/${encodeURIComponent(activePersona.persona_id)}`, { method: 'DELETE' })
+      if (!response.ok) throw new Error(await responseError(response))
+      setPersonaId('teacher')
+      setEnableWebSearch(false)
+      resetConversation('default')
+      setConversationLocation(null)
+      await refreshPlatformOptions()
+    } catch (caught) {
+      setHistoryError(caught instanceof Error ? caught.message : '删除场景失败')
+    }
+  }
+
   const loadConversation = async (conversationId: string, updateLocation = true) => {
     if (busyRef.current) return
     setHistoryLoading(true)
@@ -694,6 +920,10 @@ function App() {
       )
       if (!response.ok) throw new Error(await responseError(response))
       const detail = (await response.json()) as ConversationDetail
+      const restoredPersonaId = detail.persona_id || 'teacher'
+      const restoredPersona = personas.find((persona) => persona.persona_id === restoredPersonaId)
+      setPersonaId(restoredPersonaId)
+      setEnableWebSearch(Boolean(restoredPersona?.web_search_default))
       setLessonId('default')
       lessonIdRef.current = 'default'
       resetConversation('default')
@@ -802,6 +1032,7 @@ function App() {
     if (backend !== 'online') return
     void refreshConversationList()
     void refreshCourseOptions()
+    void refreshPlatformOptions()
     const initialConversationId = conversationIdFromHash()
     if (initialConversationId && threadIdRef.current !== initialConversationId) {
       void loadConversation(initialConversationId, false)
@@ -871,6 +1102,9 @@ function App() {
         // the latest response instead of accidentally creating a new thread.
         thread_id: threadIdRef.current,
         lesson_id: lessonId,
+        persona_id: personaId,
+        knowledge_base_id: null,
+        enable_web_search: enableWebSearch,
         text,
         render_video: videoEnabled,
         lesson_action: lessonAction,
@@ -1013,6 +1247,7 @@ function App() {
     setMediaError('')
     setMediaRetry(null)
     setPipelineTimings(null)
+    clearVideoExport()
     completedFloatJobsRef.current.clear()
     clearPreparedVideos()
     setVideoUrl(null)
@@ -1022,7 +1257,9 @@ function App() {
     setCurrentJob(null)
     const localOnly = ['start', 'advance', 'answer'].includes(lessonAction)
       && (guidedLecture || interactivePractice)
-    setThinkingHint(localOnly ? '正在推进本地 LangGraph 课程状态，不调用语言模型' : '正在调用教学模型')
+    setThinkingHint(localOnly
+      ? '正在推进本地 LangGraph 课程状态，不调用语言模型'
+      : 'Agent 正在判断是否需要知识库或官网工具')
     setStage('thinking')
 
     try {
@@ -1175,6 +1412,7 @@ function App() {
     setMediaError('')
     setThinkingHint('只重新生成语音和视频，不调用语言模型')
     setStage('thinking')
+    clearVideoExport()
     completedFloatJobsRef.current.clear()
     const requestStarted = performance.now()
     try {
@@ -1185,7 +1423,8 @@ function App() {
           text: mediaRetry.text,
           emotion: mediaRetry.emotion,
           speech_rate: mediaRetry.speechRate,
-          render_video: videoEnabled,
+          render_video: true,
+          persona_id: personaId,
         }),
       })
       if (!response.ok) throw new Error(await responseError(response))
@@ -1215,6 +1454,121 @@ function App() {
     } catch (caught) {
       setMediaError(caught instanceof Error ? caught.message : '媒体重试失败')
       setStage('error')
+    }
+  }
+
+  const generateTextVideo = async (
+    rawText: string,
+    emotion: string,
+    speechRate: number,
+    sourceLabel: string,
+  ) => {
+    const text = rawText.trim()
+    if (!text || busy || backend !== 'online' || worker !== 'online') return
+    setError('')
+    setMediaError('')
+    setMediaRetry(null)
+    setPipelineTimings(null)
+    clearVideoExport()
+    clearPreparedVideos()
+    setVideoUrl(null)
+    setTalkVideoVisible(false)
+    setVideoSegments([])
+    setActiveSegmentIndex(0)
+    setCurrentJob(null)
+    completedFloatJobsRef.current.clear()
+    setThinkingHint(`${sourceLabel}直接进入 TTS 与 FLOAT，不重复调用语言模型`)
+    setStage('thinking')
+    const requestStarted = performance.now()
+    try {
+      const response = await fetch('/v1/media', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          emotion,
+          speech_rate: speechRate,
+          render_video: true,
+          persona_id: personaId,
+        }),
+      })
+      if (!response.ok) throw new Error(await responseError(response))
+      const result = (await response.json()) as Pick<ChatResult, 'media_segments' | 'timings' | 'media_error'>
+      setPipelineTimings({
+        ...(result.timings || {}),
+        graph_ms: 0,
+        client_roundtrip_ms: Number((performance.now() - requestStarted).toFixed(2)),
+      })
+      if (result.media_error) {
+        setMediaError(result.media_error)
+        setMediaRetry({ text, emotion, speechRate })
+        setStage('error')
+        return
+      }
+      const rendered = (result.media_segments || []).filter(
+        (segment) => segment.video_job !== null || Boolean(segment.video_url),
+      )
+      if (rendered.length === 0) throw new Error('没有返回可播放的视频任务')
+      setVideoSegments(rendered)
+      await prepareVideoSegment(rendered, 0)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : `${sourceLabel}视频生成失败`)
+      setStage('error')
+    }
+  }
+
+  const generateScriptVideo = async () => {
+    await generateTextVideo(
+      scriptText,
+      scriptEmotion,
+      scriptSpeechRate,
+      '指定台词',
+    )
+  }
+
+  const generateMessageVideo = async (message: Message) => {
+    const liveSelection = window.getSelection()?.toString().trim() || ''
+    const selection = message.text.includes(liveSelection) && liveSelection
+      ? liveSelection
+      : selectedMessageTextRef.current
+    const selectedText = selection && message.text.includes(selection)
+      ? selection
+      : message.text
+    selectedMessageTextRef.current = ''
+    await generateTextVideo(
+      selectedText,
+      message.emotion || 'neutral',
+      1,
+      selection && message.text.includes(selection) ? '选中文字' : '选中回复',
+    )
+  }
+
+  const exportGeneratedVideo = async () => {
+    if (videoSegments.length === 0 || exportLoading) return
+    setExportLoading(true)
+    setExportError('')
+    setVideoExport(null)
+    try {
+      const videoUrls = await Promise.all(videoSegments.map(async (segment, index) => {
+        if (segment.video_url) return new URL(segment.video_url, window.location.origin).pathname
+        if (!segment.video_job) throw new Error(`第 ${index + 1} 段没有可导出的视频`)
+        const ready = await pollVideo(segment.video_job.job_id, index, false)
+        return new URL(ready, window.location.origin).pathname
+      }))
+      const response = await fetch('/v1/video-exports', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          video_urls: videoUrls,
+          filename: `${personaName}-${interactionView === 'script' ? '指定台词' : '讲解'}-${Date.now()}.mp4`,
+        }),
+      })
+      if (!response.ok) throw new Error(await responseError(response))
+      setVideoExport((await response.json()) as VideoExportResult)
+    } catch (caught) {
+      setExportError(caught instanceof Error ? caught.message : '视频导出失败')
+    } finally {
+      setExportLoading(false)
     }
   }
 
@@ -1274,7 +1628,7 @@ function App() {
     setRagStatus(null)
     setCourseBuilderView('library')
     try {
-      const params = new URLSearchParams({ filename: coursePdf.name })
+      const params = new URLSearchParams({ filename: coursePdf.name, persona_id: personaId })
       const response = await fetch(`/v1/course-imports?${params.toString()}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/pdf' },
@@ -1306,6 +1660,7 @@ function App() {
       if (!response.ok) throw new Error(await responseError(response))
       const status = (await response.json()) as RAGStatus
       setRagStatus(status)
+      await refreshPlatformOptions()
       setCoursePublishNotice(
         `教材问答索引已建立：${status.text_pages || 0}个文字页、${status.chunk_count || 0}个检索片段。此步骤没有调用语言模型。`,
       )
@@ -1797,11 +2152,11 @@ function App() {
       if (!mountedRef.current) return
       clearPreparedVideos()
       setVideoUrl(null)
-      setVideoSegments([])
       setActiveSegmentIndex(0)
       setCurrentJob(null)
       const pending = pendingTurnPromiseRef.current
       if (pending) {
+        setVideoSegments([])
         setStage('rendering')
         void pending.then(promotePendingTurn).catch((caught) => {
           if (!mountedRef.current) return
@@ -1885,7 +2240,7 @@ function App() {
   }
 
   const modeLabel = lessonId === 'default'
-    ? '自由问答'
+    ? `${personaTitle} · 自由问答`
     : selectedCourse?.title || '固定课程'
   const lessonStatus = !teachingState
     ? '尚未开始'
@@ -1919,8 +2274,8 @@ function App() {
         <div className="brand">
           <span className="brand-mark">知</span>
           <div>
-            <strong>知伴 · Virtual Teacher</strong>
-            <span>LangGraph 长记忆虚拟教师</span>
+            <strong>知伴 · Virtual Avatar</strong>
+            <span>可配置角色、知识库与联网 Agent</span>
           </div>
         </div>
         <div className="service-group" aria-label="服务状态">
@@ -1935,6 +2290,55 @@ function App() {
 
       <section className="workspace">
         <nav className="history-panel" aria-label="自由问答历史">
+          <div className="scene-switcher">
+            <span className="eyebrow">SCENE TEMPLATE</span>
+            <strong>应用场景</strong>
+            <select
+              value={personaId}
+              disabled={busy}
+              onChange={(event) => {
+                const nextId = event.target.value
+                const next = personas.find((item) => item.persona_id === nextId)
+                setPersonaId(nextId)
+                setLessonId('default')
+                lessonIdRef.current = 'default'
+                setEnableWebSearch(Boolean(next?.web_search_default))
+                resetConversation('default')
+                setMessages([{
+                  id: createId(), role: 'assistant',
+                  text: next?.greeting || '新的问答会话已经开始。', time: now(), emotion: 'happy',
+                }])
+                setIdleVideoAvailable(true)
+                setConversationLocation(null)
+              }}
+              aria-label="选择虚拟人场景"
+            >
+              {(personas.length > 0 ? personas : [{
+                persona_id: 'teacher', name: '林老师', scene: '学习与课程讲授',
+              } as PersonaOption]).map((persona) => (
+                <option key={persona.persona_id} value={persona.persona_id}>
+                  {persona.name} · {persona.scene}
+                </option>
+              ))}
+            </select>
+            {activePersona && <p>{activePersona.description}</p>}
+            <button
+              className="create-scene-button"
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setPersonaCreateError('')
+                setShowPersonaCreator(true)
+              }}
+            >
+              ＋ 新增应用场景
+            </button>
+            {activePersona && !activePersona.built_in && (
+              <button className="delete-scene-button" type="button" disabled={busy} onClick={() => void deleteCurrentPersona()}>
+                删除当前自定义场景
+              </button>
+            )}
+          </div>
           <div className="history-heading">
             <div>
               <span className="eyebrow">CHAT HISTORY</span>
@@ -1949,24 +2353,25 @@ function App() {
               ＋ 新建问答
             </button>
           </div>
-          <div className="course-tool-buttons">
+          <div className={`course-tool-buttons ${personaId === 'teacher' ? '' : 'single'}`}>
             <button
               className="import-course-button"
               type="button"
               onClick={() => {
                 setShowCourseManager(false)
+                setCourseBuilderView('library')
                 setShowCourseImport(true)
               }}
             >
-              ⇧ 导入教材PDF
+              ⇧ {personaId === 'teacher' ? '导入教材 / 知识库' : '导入知识资料'}
             </button>
-            <button
+            {personaId === 'teacher' && <button
               className="manage-course-button"
               type="button"
               onClick={() => void openCourseManager()}
             >
               ◫ 管理课程
-            </button>
+            </button>}
           </div>
           <div className="history-list">
             {historyLoading && conversations.length === 0 && (
@@ -2012,8 +2417,8 @@ function App() {
         <section className="teacher-panel">
           <div className="panel-heading">
             <div>
-              <span className="eyebrow">AI TEACHER</span>
-              <h1>专注于你的学习节奏</h1>
+              <span className="eyebrow">AI AVATAR · {personaTitle}</span>
+              <h1>{activePersona?.scene || '专注于你的学习节奏'}</h1>
             </div>
             {lessonId !== 'default' && (
               <button className="ghost-button" type="button" disabled={busy} onClick={() => void resetCurrentMode()}>
@@ -2028,28 +2433,28 @@ function App() {
             <div className="media-frame">
               <img
                 className="media-backdrop"
-                src="/v1/avatar/reference"
+                src={personaReference}
                 alt=""
                 aria-hidden="true"
               />
               {idleVideoAvailable ? (
                 <video
                   className={`media-subject media-base ${talkVideoVisible ? 'media-base-hidden' : ''}`}
-                  src="/v1/avatar/idle"
-                  poster="/v1/avatar/reference"
+                  src={personaIdleVideo}
+                  poster={personaReference}
                   autoPlay
                   loop
                   muted
                   playsInline
                   preload="auto"
-                  aria-label="虚拟教师待机动画"
+                  aria-label={`${personaTitle}待机动画`}
                   onError={() => setIdleVideoAvailable(false)}
                 />
               ) : (
                 <img
                   className={`media-subject media-base ${talkVideoVisible ? 'media-base-hidden' : ''}`}
-                  src="/v1/avatar/reference"
-                  alt="虚拟教师参考形象"
+                  src={personaReference}
+                  alt={`${personaTitle}参考形象`}
                 />
               )}
               {videoUrl && (
@@ -2082,7 +2487,7 @@ function App() {
               )}
               <div className="teacher-name">
                 <span className="live-dot" />
-                林老师
+                {personaName}
               </div>
             </div>
           </div>
@@ -2122,6 +2527,24 @@ function App() {
             </div>
           )}
 
+          {videoSegments.length > 0 && (
+            <div className="video-export-bar">
+              <div>
+                <strong>视频作品</strong>
+                <span>{videoSegments.length} 段 · 导出时自动合并为完整 MP4</span>
+              </div>
+              <button type="button" disabled={exportLoading} onClick={() => void exportGeneratedVideo()}>
+                {exportLoading ? '正在准备导出…' : videoExport ? '重新导出' : '导出完整视频'}
+              </button>
+              {videoExport && (
+                <a href={videoExport.video_url} download={videoExport.filename}>
+                  下载 {videoExport.filename}
+                </a>
+              )}
+              {exportError && <span className="video-export-error">{exportError}</span>}
+            </div>
+          )}
+
           <div className="lesson-strip">
             <div>
               <span>当前模式</span>
@@ -2155,6 +2578,7 @@ function App() {
               </button>
               {showPerformance && (
                 <div className="performance-grid">
+                  <span>Agent 路由<strong>{formatMilliseconds(pipelineTimings.router_ms)}</strong></span>
                   <span>LangGraph / LLM<strong>{formatMilliseconds(pipelineTimings.graph_ms)}</strong></span>
                   <span>TTS<strong>{formatMilliseconds(pipelineTimings.tts_ms)}</strong></span>
                   <span>FLOAT 提交<strong>{formatMilliseconds(pipelineTimings.float_submit_ms)}</strong></span>
@@ -2172,36 +2596,60 @@ function App() {
         <aside className="conversation-panel">
           <div className="conversation-header">
             <div>
-              <span className="eyebrow">LESSON DIALOGUE</span>
-              <h2>课堂对话</h2>
+              <span className="eyebrow">{interactionView === 'dialogue' ? 'AGENT DIALOGUE' : 'SCRIPT STUDIO'}</span>
+              <h2>{interactionView === 'dialogue' ? `${personaName}对话` : '指定台词创作'}</h2>
             </div>
-            <select
-              value={lessonId}
-              disabled={busy}
-              onChange={(event) => {
-                const selectedMode = event.target.value
-                void selectMode(selectedMode)
-              }}
-              aria-label="选择教学模式"
-            >
-              <option value="default">自由问答</option>
-              {courseOptions.map((course) => (
-                <option key={course.lesson_id} value={course.lesson_id}>{course.title}</option>
-              ))}
-            </select>
+            <div className="conversation-actions">
+              <div className="interaction-tabs" aria-label="选择生成方式">
+                <button type="button" className={interactionView === 'dialogue' ? 'active' : ''} disabled={busy} onClick={() => setInteractionView('dialogue')}>智能对话</button>
+                <button type="button" className={interactionView === 'script' ? 'active' : ''} disabled={busy} onClick={() => setInteractionView('script')}>台词创作</button>
+              </div>
+              {interactionView === 'dialogue' && <select
+                value={lessonId}
+                disabled={busy}
+                onChange={(event) => {
+                  const selectedMode = event.target.value
+                  void selectMode(selectedMode)
+                }}
+                aria-label="选择教学模式"
+              >
+                <option value="default">自由问答</option>
+                {personaId === 'teacher' && courseOptions.map((course) => (
+                  <option key={course.lesson_id} value={course.lesson_id}>{course.title}</option>
+                ))}
+              </select>}
+            </div>
           </div>
 
-          <div className="messages" aria-live="polite">
+          {interactionView === 'dialogue' ? <><div className="messages" aria-live="polite">
             {messages.map((message) => (
               <article key={message.id} className={`message ${message.role}`}>
                 <div className="message-meta">
-                  <span>{message.role === 'assistant' ? '林老师' : '你'}</span>
+                  <span>{message.role === 'assistant' ? personaName : '你'}</span>
                   <time>{message.time}</time>
                 </div>
-                <p>{message.text}</p>
+                <p onMouseUp={() => {
+                  const selected = window.getSelection()?.toString().trim() || ''
+                  selectedMessageTextRef.current = message.text.includes(selected) ? selected : ''
+                }}>{message.text}</p>
+                {message.role === 'assistant' && videoMode === 'on_demand' && (
+                  <button
+                    className="message-video-button"
+                    type="button"
+                    disabled={busy || worker !== 'online'}
+                    title={worker === 'online' ? '先选中部分文字可只生成选中内容；未选择时生成整条回复' : '请先启动本地或远程 FLOAT 服务'}
+                    onClick={() => void generateMessageVideo(message)}
+                  >
+                    {worker === 'online' ? '生成视频' : 'FLOAT 离线'}
+                  </button>
+                )}
                 {message.sources && message.sources.length > 0 && (
                   <div className="message-sources" aria-label="教材来源">
-                    {message.sources.map((source, index) => (
+                    {message.sources.map((source, index) => source.source_type === 'web' && source.url ? (
+                      <a key={`${message.id}-web-${index}`} href={source.url} target="_blank" rel="noreferrer">
+                        官网 · {source.title || source.url}
+                      </a>
+                    ) : (
                       <span key={`${message.id}-source-${source.page_number}-${index}`} title={source.snippet}>
                         PDF第{source.page_number}页 · {source.chapter_title}
                       </span>
@@ -2214,7 +2662,31 @@ function App() {
           </div>
 
           <div className="composer">
+            {lessonId === 'default' && (
+              <div className="agent-controls">
+                <button
+                  className="scene-knowledge-summary"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setCourseBuilderView('library')
+                    setShowCourseImport(true)
+                  }}
+                >
+                  <span>{sceneKnowledgeName}</span>
+                  <strong>{activeSceneKnowledge.length > 0 ? `${activeSceneKnowledge.length} 份资料` : '空 · 点击添加'}</strong>
+                </button>
+                {activePersona?.web_search_available && (
+                  <label className="agent-web-toggle">
+                    <input type="checkbox" checked={enableWebSearch} disabled={busy} onChange={(event) => setEnableWebSearch(event.target.checked)} />
+                    允许 Agent 联网
+                  </label>
+                )}
+              </div>
+            )}
+            {activePersona?.safety_notice && <p className="persona-notice">{activePersona.safety_notice}</p>}
             {lessonId === 'default'
+              && personaId === 'teacher'
               && (!dynamicLecture || teachingState?.lesson_phase === 'dynamic_complete') && (
               <button
                 className="lecture-start-button"
@@ -2324,16 +2796,16 @@ function App() {
                   )}
                 </div>
               )}
-            <label className={`video-toggle ${worker !== 'online' || busy ? 'disabled' : ''}`}>
-              <input
-                type="checkbox"
-                checked={videoEnabled}
-                disabled={worker !== 'online' || busy}
-                onChange={(event) => setRenderVideo(event.target.checked)}
-              />
-              <span className="toggle-track"><i /></span>
-              生成说话视频
-            </label>
+            <div className="video-mode-picker">
+              <span>视频生成方式</span>
+              <div>
+                <button type="button" className={videoMode === 'on_demand' ? 'active' : ''} disabled={busy} onClick={() => setVideoMode('on_demand')}>按需生成</button>
+                <button type="button" className={videoMode === 'automatic' ? 'active' : ''} disabled={busy || worker !== 'online'} onClick={() => setVideoMode('automatic')}>自动视频</button>
+              </div>
+              <small>{worker === 'online'
+                ? videoMode === 'automatic' ? '每次AI回答都会生成视频' : '先快速对话，再从AI回复中选择内容生成'
+                : 'FLOAT离线：当前自动使用纯文本对话'}</small>
+            </div>
             <div className="input-row">
               <textarea
                 value={input}
@@ -2410,9 +2882,95 @@ function App() {
                   ? 'Enter 会自动识别明显问句 · 也可以使用上方按钮明确选择'
                   : 'Enter 发送 · Shift + Enter 换行 · 视频生成会调用 TTS'}
             </p>
-          </div>
+          </div></> : (
+            <section className="script-studio">
+              <div className="script-studio-intro">
+                <span>DIRECT AVATAR VIDEO</span>
+                <h3>让{personaName}朗读你指定的内容</h3>
+                <p>台词直接进入 TTS 与 FLOAT，不调用 LangGraph、知识库、联网或文本大模型。长文本仍会按完整句子自动分段并连续播放。</p>
+              </div>
+              <label className="script-textarea">
+                <span>视频台词</span>
+                <textarea
+                  value={scriptText}
+                  maxLength={12000}
+                  rows={12}
+                  disabled={busy}
+                  placeholder="输入希望当前角色说出的完整台词……"
+                  onChange={(event) => setScriptText(event.target.value)}
+                />
+                <small>{scriptText.length}/12000 字符</small>
+              </label>
+              <div className="script-options">
+                <label>表达状态
+                  <select value={scriptEmotion} disabled={busy} onChange={(event) => setScriptEmotion(event.target.value)}>
+                    <option value="neutral">自然</option>
+                    <option value="happy">积极</option>
+                    <option value="sad">低沉</option>
+                    <option value="surprise">惊讶</option>
+                  </select>
+                </label>
+                <label>语速 {scriptSpeechRate.toFixed(2)}×
+                  <input type="range" min="0.7" max="1.3" step="0.05" value={scriptSpeechRate} disabled={busy} onChange={(event) => setScriptSpeechRate(Number(event.target.value))} />
+                </label>
+              </div>
+              <button
+                className="script-generate-button"
+                type="button"
+                disabled={!scriptText.trim() || busy || backend !== 'online' || worker !== 'online'}
+                onClick={() => void generateScriptVideo()}
+              >
+                {busy ? '正在生成台词视频…' : worker !== 'online' ? '请先连接 FLOAT 服务' : '生成指定台词视频'}
+              </button>
+              <p className="script-studio-note">生成完成后，可在左侧视频下方导出并下载完整 MP4。</p>
+            </section>
+          )}
         </aside>
       </section>
+      {showPersonaCreator && (
+        <div className="course-import-backdrop" role="presentation">
+          <section className="course-import-dialog persona-creator-dialog" role="dialog" aria-modal="true" aria-label="新增应用场景">
+            <header>
+              <div>
+                <span className="eyebrow">SCENE BUILDER</span>
+                <h2>新增应用场景</h2>
+              </div>
+              <button type="button" aria-label="关闭" onClick={() => setShowPersonaCreator(false)}>×</button>
+            </header>
+            <p className="course-import-intro">
+              场景由人物形象、角色指令和知识库组成；RAG、联网 Agent、语音与 FLOAT 视频由平台统一提供。创建后仍可继续导入新的PDF知识资料。
+            </p>
+            <div className="persona-form-grid">
+              <label>场景ID（英文）<input value={personaDraft.persona_id} maxLength={48} placeholder="campus-guide" onChange={(event) => setPersonaDraft((current) => ({ ...current, persona_id: event.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') }))} /></label>
+              <label>角色名称<input value={personaDraft.name} maxLength={40} placeholder="校园小助理" onChange={(event) => setPersonaDraft((current) => ({ ...current, name: event.target.value }))} /></label>
+              <label>角色称谓<input value={personaDraft.title} maxLength={60} placeholder="校园讲解员" onChange={(event) => setPersonaDraft((current) => ({ ...current, title: event.target.value }))} /></label>
+              <label>应用场景<input value={personaDraft.scene} maxLength={100} placeholder="校园参观与招生介绍" onChange={(event) => setPersonaDraft((current) => ({ ...current, scene: event.target.value }))} /></label>
+              <label className="wide">场景简介<input value={personaDraft.description} maxLength={300} placeholder="这个角色能完成什么任务" onChange={(event) => setPersonaDraft((current) => ({ ...current, description: event.target.value }))} /></label>
+              <label className="wide">欢迎语<textarea value={personaDraft.greeting} maxLength={500} onChange={(event) => setPersonaDraft((current) => ({ ...current, greeting: event.target.value }))} /></label>
+              <label className="wide">角色与安全指令<textarea value={personaDraft.system_prompt} maxLength={3000} onChange={(event) => setPersonaDraft((current) => ({ ...current, system_prompt: event.target.value }))} /></label>
+              <label className="wide">联网域名（可选，逗号分隔）<input value={personaDraft.allowed_web_domains} placeholder="example.edu.cn；留空表示允许检索公开网页" onChange={(event) => setPersonaDraft((current) => ({ ...current, allowed_web_domains: event.target.value }))} /></label>
+              <label>角色形象<input type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => setPersonaAvatar(event.target.files?.[0] || null)} /></label>
+              <label>界面主题色<input type="color" value={personaDraft.accent} onChange={(event) => setPersonaDraft((current) => ({ ...current, accent: event.target.value }))} /></label>
+              <label className="wide">语音风格<input value={personaDraft.tts_instruction} maxLength={300} onChange={(event) => setPersonaDraft((current) => ({ ...current, tts_instruction: event.target.value }))} /></label>
+              <label className="persona-check"><input type="checkbox" checked={personaDraft.web_search_default} onChange={(event) => setPersonaDraft((current) => ({ ...current, web_search_default: event.target.checked }))} />默认允许 Agent 联网</label>
+            </div>
+            <p className="persona-form-note">
+              知识库可暂时留空。创建场景后上传的PDF会自动加入该场景的统一知识库。
+            </p>
+            {personaCreateError && <p className="course-import-error" role="alert">{personaCreateError}</p>}
+            <div className="persona-form-actions">
+              <button type="button" onClick={() => setShowPersonaCreator(false)}>取消</button>
+              <button
+                type="button"
+                disabled={personaCreateLoading || !personaAvatar || !personaDraft.persona_id || !personaDraft.name || !personaDraft.scene || !personaDraft.description || !personaDraft.greeting || !personaDraft.system_prompt}
+                onClick={() => void createCustomPersona()}
+              >
+                {personaCreateLoading ? '正在保存场景…' : '创建并切换到新场景'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {showCourseManager && (
         <div className="course-import-backdrop" role="presentation">
           <section className="course-import-dialog course-manager-dialog" role="dialog" aria-modal="true" aria-label="课程管理">
@@ -2485,33 +3043,56 @@ function App() {
       )}
       {showCourseImport && (
         <div className="course-import-backdrop" role="presentation">
-          <section className="course-import-dialog" role="dialog" aria-modal="true" aria-label="导入教材PDF">
+          <section className="course-import-dialog" role="dialog" aria-modal="true" aria-label={knowledgeOnlyMode ? '导入知识资料' : '导入教材PDF'}>
             <header>
               <div>
-                <span className="eyebrow">COURSE BUILDER</span>
-                <h2>导入教材PDF</h2>
+                <span className="eyebrow">{knowledgeOnlyMode ? 'KNOWLEDGE BASE' : 'COURSE BUILDER'}</span>
+                <h2>{knowledgeOnlyMode ? '导入知识资料' : '导入教材PDF'}</h2>
               </div>
-              <button type="button" aria-label="关闭" onClick={() => setShowCourseImport(false)}>×</button>
+              <button type="button" aria-label="关闭" onClick={() => {
+                setShowCourseImport(false)
+                void refreshPlatformOptions()
+              }}>×</button>
             </header>
             <p className="course-import-intro">
-              上传一次完整PDF后，系统会依次尝试书签、正文章标题和编号标题；仍无法识别时按固定页数分组。选择内容单元和生成课程是分开的：结构识别与正文预览不调用模型。
+              {knowledgeOnlyMode
+                ? `上传PDF并建立本地检索索引后，${personaName}即可依据该资料回答。PDF与索引保存在本机，建立索引不调用语言模型。`
+                : '上传一次完整PDF后，系统会依次尝试书签、正文章标题和编号标题；仍无法识别时按固定页数分组。选择内容单元和生成课程是分开的：结构识别与正文预览不调用模型。'}
             </p>
+            <section className="scene-knowledge-library">
+              <header>
+                <div><span>当前场景知识库</span><strong>{sceneKnowledgeName}</strong></div>
+                <small>{activeSceneKnowledge.length} 份资料</small>
+              </header>
+              {activeSceneKnowledge.length === 0 ? (
+                <p>当前知识库为空。你仍可直接问答或启用联网；上传PDF并建立索引后，Agent会优先检索这里的资料。</p>
+              ) : (
+                <div className="scene-knowledge-items">
+                  {activeSceneKnowledge.map((knowledge) => (
+                    <div key={knowledge.knowledge_base_id}>
+                      <span><strong>{knowledge.title}</strong><small>{knowledge.description} · {knowledge.indexed ? '索引已就绪' : '等待建立索引'}</small></span>
+                      <button type="button" onClick={() => void removeSceneKnowledge(knowledge)}>从场景移除</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
             <nav className="course-builder-tabs" aria-label="教材课程工作台">
               <button
                 type="button"
                 className={courseBuilderView === 'library' ? 'active' : ''}
                 onClick={() => setCourseBuilderView('library')}
               >
-                1. 教材与章节
+                {knowledgeOnlyMode ? '知识资料与索引' : '1. 教材与章节'}
               </button>
-              <button
+              {!knowledgeOnlyMode && <button
                 type="button"
                 className={courseBuilderView === 'editor' ? 'active' : ''}
                 disabled={!coursePreview}
                 onClick={() => setCourseBuilderView('editor')}
               >
                 2. 课程草稿编辑
-              </button>
+              </button>}
             </nav>
             {courseBuilderView === 'library' && (
               <>
@@ -2540,15 +3121,17 @@ function App() {
             </label>
             <div className="full-book-actions">
               <button type="button" disabled={!coursePdf || courseUploadLoading} onClick={() => void uploadFullCoursePdf()}>
-                {courseUploadLoading ? '正在上传并识别目录…' : '上传整本PDF并识别章节'}
+                {courseUploadLoading ? '正在上传并识别目录…' : knowledgeOnlyMode ? '上传PDF并识别内容' : '上传整本PDF并识别章节'}
               </button>
-              <span>PDF保存在本机 data 目录，不上传到第三方；只有生成课程时才把所选章节正文发送给千问。</span>
+              <span>{knowledgeOnlyMode
+                ? 'PDF保存在本机 data 目录，不上传到第三方；建立RAG索引也在本地完成。'
+                : 'PDF保存在本机 data 目录，不上传到第三方；只有生成课程时才把所选章节正文发送给千问。'}</span>
             </div>
             {courseImportRecord && (
               <section className="chapter-library">
                 <header>
                   <div>
-                    <span>已保存整本教材</span>
+                    <span>{knowledgeOnlyMode ? '已保存知识资料' : '已保存整本教材'}</span>
                     <strong>{courseImportRecord.filename}</strong>
                   </div>
                   <div className="chapter-library-actions">
@@ -2560,9 +3143,11 @@ function App() {
                     >
                       {ragIndexLoading
                         ? '正在建立索引…'
-                        : ragStatus?.indexed ? '重新建立教材问答索引' : '建立教材问答索引'}
+                        : ragStatus?.indexed
+                          ? `重新建立${knowledgeOnlyMode ? '知识' : '教材'}问答索引`
+                          : `建立${knowledgeOnlyMode ? '知识' : '教材'}问答索引`}
                     </button>
-                    <button
+                    {!knowledgeOnlyMode && <button
                       type="button"
                       disabled={chapterSaveLoading || courseImportLoading}
                       onClick={() => {
@@ -2574,7 +3159,7 @@ function App() {
                       }}
                     >
                       {chapterEditMode ? '取消调整' : '调整标题和页码'}
-                    </button>
+                    </button>}
                   </div>
                 </header>
                 {courseImportRecord.structure_warning && <p>{courseImportRecord.structure_warning}</p>}
@@ -2627,8 +3212,10 @@ function App() {
                             type="button"
                             key={chapter.chapter_index}
                             className={`${selectedChapterIndex === chapter.chapter_index ? 'active' : ''} ${draft ? 'generated' : ''} ${draft?.stale ? 'stale' : ''}`}
-                            disabled={courseImportLoading || courseImportRecord.requires_ocr}
-                            onClick={() => void previewImportedChapter(chapter)}
+                            disabled={courseImportLoading || courseImportRecord.requires_ocr || knowledgeOnlyMode}
+                            onClick={() => {
+                              if (!knowledgeOnlyMode) void previewImportedChapter(chapter)
+                            }}
                           >
                             <strong>{chapter.title}</strong>
                             <span>PDF第{chapter.start_page}–{chapter.end_page}页 · {chapter.page_count}页</span>
@@ -2639,23 +3226,25 @@ function App() {
                         )
                       })}
                     </div>
-                    <p>点击一个内容单元只会在本机提取正文；预览确认后再单独触发课程生成。</p>
+                    <p>{knowledgeOnlyMode
+                      ? `建立索引后，整份资料即可在${personaName}问答中选择使用，不会自动生成课程。`
+                      : '点击一个内容单元只会在本机提取正文；预览确认后再单独触发课程生成。'}</p>
                   </>
                 )}
               </section>
             )}
-            <div className="page-range-row">
+            {!knowledgeOnlyMode && <div className="page-range-row">
               <label>起始页<input type="number" min="1" value={courseStartPage} onChange={(event) => setCourseStartPage(event.target.value)} /></label>
               <label>结束页<input type="number" min="1" value={courseEndPage} onChange={(event) => setCourseEndPage(event.target.value)} /></label>
               <button type="button" disabled={!coursePdf || courseImportLoading} onClick={() => void previewCoursePdf()}>
                 {courseImportLoading ? '正在提取…' : '按页码快速预览'}
               </button>
-            </div>
+            </div>}
               </>
             )}
             {courseImportError && <p className="course-import-error">{courseImportError}</p>}
             {coursePublishNotice && <p className="course-import-success">{coursePublishNotice}</p>}
-            {courseBuilderView === 'editor' && coursePreview && (
+            {!knowledgeOnlyMode && courseBuilderView === 'editor' && coursePreview && (
               <div className="course-preview">
                 <div className="course-preview-summary">
                   <span>总页数<strong>{coursePreview.total_pages}</strong></span>

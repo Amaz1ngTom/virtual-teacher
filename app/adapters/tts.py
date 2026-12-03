@@ -29,6 +29,8 @@ class TTSProvider(Protocol):
         *,
         emotion: str = "neutral",
         speech_rate: float = 1.0,
+        voice: str | None = None,
+        persona_instruction: str = "",
     ) -> TTSResult: ...
 
 
@@ -43,7 +45,11 @@ _EMOTION_INSTRUCTIONS = {
 }
 
 
-def build_teacher_instruction(emotion: str, speech_rate: float) -> str:
+def build_teacher_instruction(
+    emotion: str,
+    speech_rate: float,
+    persona_instruction: str = "",
+) -> str:
     """Turn graph control fields into a Qwen3-TTS natural-language instruction."""
     rate = min(1.4, max(0.6, float(speech_rate)))
     if rate <= 0.8:
@@ -53,9 +59,9 @@ def build_teacher_instruction(emotion: str, speech_rate: float) -> str:
     else:
         rate_text = "语速自然适中"
     emotion_text = _EMOTION_INSTRUCTIONS.get(emotion, _EMOTION_INSTRUCTIONS["neutral"])
+    role_text = persona_instruction.strip() or "使用清晰、亲切、耐心的中文虚拟教师口吻。"
     return (
-        "使用清晰、亲切、耐心的中文虚拟教师口吻。"
-        f"{emotion_text}；{rate_text}。"
+        role_text + f"{emotion_text}；{rate_text}。"
         "准确朗读原文，不要添加、删改或解释内容。"
     )
 
@@ -100,6 +106,8 @@ class QwenTTS:
         *,
         emotion: str = "neutral",
         speech_rate: float = 1.0,
+        voice: str | None = None,
+        persona_instruction: str = "",
     ) -> TTSResult:
         text = text.strip()
         if not text:
@@ -107,7 +115,10 @@ class QwenTTS:
         if len(text) > 600:
             raise ValueError("Qwen3-TTS accepts at most 600 characters per request")
 
-        instruction = build_teacher_instruction(emotion, speech_rate)
+        selected_voice = (voice or self.voice).strip()
+        instruction = build_teacher_instruction(
+            emotion, speech_rate, persona_instruction
+        )
         response = self.session.post(
             self.endpoint,
             headers={
@@ -118,7 +129,7 @@ class QwenTTS:
                 "model": self.model,
                 "input": {
                     "text": text,
-                    "voice": self.voice,
+                    "voice": selected_voice,
                     "language_type": "Chinese",
                     "instructions": instruction,
                     "optimize_instructions": self.optimize_instructions,
@@ -158,7 +169,7 @@ class QwenTTS:
             audio_path=output_path,
             provider="qwen",
             model=self.model,
-            voice=self.voice,
+            voice=selected_voice,
             characters=int(usage.get("characters", len(text))),
             request_id=str(payload.get("request_id", "")),
         )
@@ -176,7 +187,10 @@ class WindowsSapiTTS:
         *,
         emotion: str = "neutral",
         speech_rate: float = 1.0,
+        voice: str | None = None,
+        persona_instruction: str = "",
     ) -> TTSResult:
+        del persona_instruction
         output_path = (self.output_dir / f"tts-{uuid.uuid4().hex}.wav").resolve()
         sapi_rate = round((min(1.4, max(0.6, speech_rate)) - 1.0) * 10)
         script = r"""
@@ -193,7 +207,7 @@ $speaker.Dispose()
         env = os.environ.copy()
         env.update(
             {
-                "VT_SAPI_VOICE": self.voice,
+                "VT_SAPI_VOICE": (voice or self.voice).strip(),
                 "VT_SAPI_RATE": str(sapi_rate),
                 "VT_SAPI_OUTPUT": str(output_path),
                 "VT_SAPI_TEXT": text,
@@ -215,6 +229,6 @@ $speaker.Dispose()
             audio_path=output_path,
             provider="windows-sapi",
             model="sapi",
-            voice=self.voice,
+            voice=(voice or self.voice).strip(),
             characters=len(text),
         )

@@ -18,6 +18,7 @@ from app.course_import import (
 )
 from app.course_import_store import CourseImportStore
 from app.rag import TextbookRAGStore
+from app.scene_knowledge import SceneKnowledgeStore
 from app.api import app
 
 
@@ -298,6 +299,7 @@ class CourseImportTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory, TestClient(app) as client:
             client.app.state.course_imports = CourseImportStore(Path(directory))
+            client.app.state.scene_knowledge = SceneKnowledgeStore(Path(directory) / "scene-knowledge.json")
             client.app.state.course_designer = FakeChapterDesigner()
             created = client.post(
                 "/v1/course-imports?filename=book.pdf",

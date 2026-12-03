@@ -102,6 +102,40 @@ class FloatWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(job.cleanup_audio)
             self.assertEqual(job.status, "queued")
 
+    def test_uploaded_reference_image_is_cached_and_can_drive_uploaded_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference_root = root / "refs"
+            reference_root.mkdir()
+            default_reference = reference_root / "teacher.png"
+            default_reference.write_bytes(b"image")
+            upload_dir = root / "private-inputs"
+            runtime = FloatWorkerRuntime(
+                WorkerConfig(
+                    float_root=root,
+                    checkpoint=root / "float.pth",
+                    default_reference_image=default_reference,
+                    audio_roots=[],
+                    reference_roots=[reference_root],
+                    output_dir=root / "video",
+                    upload_dir=upload_dir,
+                )
+            )
+            runtime.state = "ready"
+            image = b"\x89PNG\r\n\x1a\n" + b"avatar" * 20
+            stored = runtime.store_reference_image(image, "image/png")
+
+            job = runtime.submit_uploaded_audio(
+                self._wav_bytes(),
+                reference_image=stored["reference_image"],
+            )
+
+            self.assertEqual(Path(job.reference_image).read_bytes(), image)
+            self.assertEqual(
+                runtime.reference_image_path(stored["reference_id"]),
+                Path(stored["reference_image"]),
+            )
+
     def test_upload_rejects_non_wav_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

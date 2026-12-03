@@ -18,7 +18,11 @@ ROOT_FILES = {
 }
 DOC_FILES = {
     "architecture.md", "asr.md", "course-builder.md", "environment.md",
-    "github-about.md", "performance-results.md", "rag.md", "release-checklist.md",
+    "general-avatar-platform-v2.md", "github-about.md", "performance-results.md",
+    "rag.md", "release-checklist.md",
+}
+DOC_ASSET_FILES = {
+    "system-flow-overview.png", "ui-flow-v2/01-teacher-home.png",
 }
 SCRIPT_FILES = {
     "README.md", "launch.bat", "local.settings.example.bat",
@@ -40,8 +44,10 @@ FRONTEND_FILES = {
 }
 ASSET_FILES = {
     "README.md", "example/teacher.svg", "teacher/real-teacher-002.png",
-    "teacher/real-teacher-002-float-aligned.png",
+    "teacher/real-teacher-002-float-aligned.png", "personas/nurse-health.png",
+    "personas/jiangnan-admissions.png",
 }
+DEMO_FILES = {"糖尿病健康教育演示资料.pdf"}
 DEPLOY_FILES = {
     "README.md", "requirements.txt", "worker.env.example", "config.sh",
     "run_worker.sh", "start_worker.sh", "stop_worker.sh", "check_worker.sh",
@@ -68,6 +74,7 @@ def selected_files(root: Path) -> list[Path]:
     for folder, names in (
         ("docs", DOC_FILES), ("scripts", SCRIPT_FILES), ("frontend", FRONTEND_FILES),
         ("assets", ASSET_FILES), ("deploy/remote_float_worker", DEPLOY_FILES),
+        ("docs/assets", DOC_ASSET_FILES), ("demo-materials", DEMO_FILES),
     ):
         candidates.update(root / folder / name for name in names)
     for folder, suffixes in (

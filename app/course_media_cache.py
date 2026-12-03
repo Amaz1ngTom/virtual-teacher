@@ -40,6 +40,8 @@ class CourseMediaCache:
         emotion: str,
         speech_rate: float,
         settings: Any,
+        tts_voice: str = "",
+        reference_image: Path | None = None,
     ) -> str:
         payload = {
             "version": 2,
@@ -50,10 +52,12 @@ class CourseMediaCache:
             "emotion": emotion,
             "speech_rate": round(float(speech_rate), 3),
             "tts_model": settings.qwen_tts_model,
-            "tts_voice": settings.qwen_tts_voice,
+            "tts_voice": tts_voice or settings.qwen_tts_voice,
             "tts_optimize_instructions": settings.qwen_tts_optimize_instructions,
             "float_no_crop": settings.float_no_crop,
-            "reference_image": _path_fingerprint(settings.float_reference_image),
+            "reference_image": _path_fingerprint(
+                reference_image or settings.float_reference_image
+            ),
         }
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")

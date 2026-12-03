@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import subprocess
 import time
 import uuid
 import wave
@@ -40,10 +42,22 @@ from app.lessons import (
     register_published_course,
     unregister_published_course,
 )
+from app.models import ToolRouteDecision
 from app.pipeline_metrics import PipelineMetricsLogger
+from app.personas import (
+    configure_persona_store,
+    create_persona,
+    delete_persona,
+    get_persona,
+    list_personas,
+    persona_reference_image,
+    save_persona_avatar,
+)
 from app.rag import RAG_BACKEND, TextbookRAGStore, format_retrieval_context
 from app.speech_text import prepare_speech_text
+from app.scene_knowledge import SceneKnowledgeStore
 from app.text_segmentation import segment_for_avatar
+from app.web_retrieval import OfficialWebRetriever, format_web_context
 
 
 class ChatRequest(BaseModel):
@@ -51,6 +65,9 @@ class ChatRequest(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
     thread_id: str | None = None
     lesson_id: str = "default"
+    persona_id: str = "teacher"
+    knowledge_base_id: str | None = None
+    enable_web_search: bool = False
     synthesize_audio: bool = False
     render_video: bool = False
     lesson_action: Literal[
@@ -80,6 +97,7 @@ class MediaRequest(BaseModel):
     emotion: str = "neutral"
     speech_rate: float = Field(default=1.0, ge=0.6, le=1.4)
     render_video: bool = True
+    persona_id: str = "teacher"
 
 
 class MediaResponse(BaseModel):
@@ -88,12 +106,18 @@ class MediaResponse(BaseModel):
     media_error: str | None = None
 
 
+class VideoExportRequest(BaseModel):
+    video_urls: list[str] = Field(min_length=1, max_length=100)
+    filename: str = Field(default="avatar-video.mp4", min_length=1, max_length=120)
+
+
 class ConversationSummary(BaseModel):
     thread_id: str
     title: str
     created_at: str
     updated_at: str
     message_count: int
+    persona_id: str = "teacher"
 
 
 class ConversationMessage(BaseModel):
@@ -108,6 +132,7 @@ class ConversationDetail(BaseModel):
     thread_id: str
     title: str
     lesson_id: str
+    persona_id: str = "teacher"
     created_at: str
     updated_at: str
     teaching_state: dict | None = None
@@ -154,9 +179,26 @@ class RAGSearchRequest(BaseModel):
     top_k: int = Field(default=4, ge=1, le=10)
 
 
+class PersonaCreateRequest(BaseModel):
+    persona_id: str = Field(min_length=3, max_length=48)
+    name: str = Field(min_length=1, max_length=40)
+    title: str = Field(min_length=1, max_length=60)
+    scene: str = Field(min_length=2, max_length=100)
+    description: str = Field(min_length=2, max_length=300)
+    greeting: str = Field(min_length=2, max_length=500)
+    system_prompt: str = Field(min_length=10, max_length=3000)
+    accent: str = Field(default="#315f55", min_length=4, max_length=20)
+    allowed_web_domains: list[str] = Field(default_factory=list, max_length=12)
+    web_search_default: bool = False
+    safety_notice: str = Field(default="", max_length=500)
+    suggested_questions: list[str] = Field(default_factory=list, max_length=6)
+    tts_instruction: str = Field(default="使用自然、清晰、友好的讲解口吻。", max_length=300)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.settings = Settings.from_env()
+    configure_persona_store(app.state.settings.data_dir)
     app.state.runtime = build_runtime(app.state.settings)
     app.state.conversations = SQLiteConversationStore(
         app.state.settings.conversation_db
@@ -171,6 +213,14 @@ async def lifespan(app: FastAPI):
     app.state.course_imports = CourseImportStore(
         app.state.settings.data_dir / "course-imports"
     )
+    app.state.scene_knowledge = SceneKnowledgeStore(
+        app.state.settings.data_dir / "scene-knowledge.json",
+        existing_import_ids=[
+            str(item.get("import_id", ""))
+            for item in app.state.course_imports.list_imports()
+            if item.get("import_id")
+        ],
+    )
     app.state.rag = TextbookRAGStore(
         app.state.settings.data_dir / "textbook-rag.sqlite3",
         embedder=LocalBGEEmbedder(
@@ -179,6 +229,7 @@ async def lifespan(app: FastAPI):
             batch_size=app.state.settings.rag_embedding_batch_size,
         ),
     )
+    app.state.official_web = OfficialWebRetriever()
     for record in app.state.course_imports.published_course_records():
         try:
             register_published_course(record)
@@ -199,12 +250,40 @@ async def lifespan(app: FastAPI):
     app.state.runtime.close()
 
 
-app = FastAPI(title="Virtual Teacher MVP", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Virtual Avatar Agent Platform", version="0.2.0", lifespan=lifespan)
 app.include_router(asr_router)
+
+
+@app.middleware("http")
+async def disable_frontend_shell_cache(request: Request, call_next):
+    """Keep the SPA entry page fresh while allowing hashed assets to be cached."""
+
+    response = await call_next(request)
+    if request.url.path in {"/", "/index.html"}:
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 
 def _video_root(settings: Settings) -> Path:
     return (settings.project_root / "outputs" / "video").resolve()
+
+
+def _persona_tts_voice(settings: Settings, persona_id: str) -> str:
+    default_voice = str(getattr(settings, "qwen_tts_voice", "") or "")
+    if str(getattr(settings, "tts_mode", "qwen")).lower() != "qwen":
+        return default_voice
+    if persona_id == "nurse":
+        return str(
+            getattr(settings, "qwen_tts_nurse_voice", default_voice)
+            or default_voice
+        )
+    if persona_id == "jiangnan":
+        return str(
+            getattr(settings, "qwen_tts_jiangnan_voice", default_voice)
+            or default_voice
+        )
+    return default_voice
 
 
 def _validated_video_path(settings: Settings, raw_path: str) -> Path:
@@ -225,6 +304,63 @@ def _downloaded_video_path(settings: Settings, job_id: str) -> Path:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid FLOAT job id") from exc
     return (_video_root(settings) / f"remote-{normalized_job_id}.mp4").resolve()
+
+
+def _video_export_root(settings: Settings) -> Path:
+    path = (settings.project_root / "outputs" / "exports").resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+async def _local_video_for_job(request: Request, job_id: str) -> Path:
+    if request.app.state.float_client is None:
+        request.app.state.float_client = build_float_client(request.app.state.settings)
+    try:
+        job = await asyncio.to_thread(request.app.state.float_client.get_job, job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"FLOAT job query failed: {exc}") from exc
+    if job.status != "completed" or not job.video_path:
+        raise HTTPException(status_code=409, detail="视频仍在生成，请稍后再导出")
+    settings = request.app.state.settings
+    if settings.float_transfer_mode != "upload":
+        return _validated_video_path(settings, job.video_path)
+    path = _downloaded_video_path(settings, job_id)
+    locks = getattr(request.app.state, "video_download_locks", None)
+    if locks is None:
+        locks = {}
+        request.app.state.video_download_locks = locks
+    download_lock = locks.setdefault(job_id, asyncio.Lock())
+    async with download_lock:
+        if not path.is_file():
+            try:
+                await asyncio.to_thread(
+                    request.app.state.float_client.download_video, job_id, path
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502, detail=f"FLOAT video download failed: {exc}"
+                ) from exc
+    return _validated_video_path(settings, str(path))
+
+
+async def _video_path_from_public_url(request: Request, raw_url: str) -> Path:
+    path = raw_url.split("?", 1)[0]
+    job_match = re.fullmatch(r"/v1/video-jobs/([A-Za-z0-9-]+)/media", path)
+    if job_match:
+        return await _local_video_for_job(request, job_match.group(1))
+    cache_match = re.fullmatch(r"/v1/course-media/([A-Fa-f0-9]+)", path)
+    if cache_match:
+        course_cache = getattr(request.app.state, "course_media_cache", None)
+        if course_cache is None:
+            raise HTTPException(status_code=404, detail="课程视频缓存不可用")
+        try:
+            cached = course_cache.get(cache_match.group(1))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if cached is None:
+            raise HTTPException(status_code=404, detail="课程视频缓存不存在")
+        return cached.resolve()
+    raise HTTPException(status_code=400, detail="导出列表中包含无效的视频地址")
 
 
 def _public_video_job(job) -> dict:
@@ -273,6 +409,9 @@ async def _build_media_segments(
     synthesize_audio: bool,
     render_video: bool,
     cache_scope: str = "",
+    reference_image: Path | None = None,
+    tts_voice: str = "",
+    tts_instruction: str = "",
 ) -> tuple[list[dict], dict, str | None]:
     settings = request.app.state.settings
     segment_texts = segment_for_avatar(
@@ -302,6 +441,8 @@ async def _build_media_segments(
                 emotion=emotion,
                 speech_rate=speech_rate,
                 settings=settings,
+                tts_voice=tts_voice,
+                reference_image=reference_image,
             )
             if course_cache.get(cache_id) is not None:
                 cached_video_url = f"/v1/course-media/{cache_id}"
@@ -333,7 +474,7 @@ async def _build_media_segments(
             continue
 
         if request.app.state.tts is None:
-            request.app.state.tts = build_tts()
+            request.app.state.tts = build_tts(settings)
         tts_started = time.perf_counter()
         try:
             tts_result = await asyncio.to_thread(
@@ -341,6 +482,8 @@ async def _build_media_segments(
                 speech_text,
                 emotion=emotion,
                 speech_rate=speech_rate,
+                voice=tts_voice or None,
+                persona_instruction=tts_instruction,
             )
         except Exception as exc:
             return media_segments, timings, (
@@ -370,7 +513,7 @@ async def _build_media_segments(
                 submitted = await asyncio.to_thread(
                     request.app.state.float_client.submit,
                     audio_path=tts_result.audio_path,
-                    reference_image=settings.float_reference_image,
+                    reference_image=reference_image or settings.float_reference_image,
                     emotion=emotion,
                 )
             except Exception as exc:
@@ -459,6 +602,94 @@ def health(request: Request) -> dict:
     }
 
 
+@app.get("/v1/personas")
+def get_personas() -> dict:
+    return {"personas": list_personas()}
+
+
+@app.post("/v1/personas", status_code=201)
+def create_custom_persona(payload: PersonaCreateRequest) -> dict:
+    try:
+        persona = create_persona(**payload.model_dump())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return persona.public_dict()
+
+
+@app.put("/v1/personas/{persona_id}/avatar/reference")
+async def upload_persona_avatar(
+    persona_id: str,
+    request: Request,
+    filename: str = Query(default="avatar.png", min_length=1, max_length=255),
+) -> dict:
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+    suffix_by_type = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+    }
+    suffix = suffix_by_type.get(content_type) or Path(filename).suffix.lower()
+    content_length = request.headers.get("content-length", "")
+    if content_length.isdigit() and int(content_length) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="角色形象不能超过10MB")
+    content = await request.body()
+    if not content:
+        raise HTTPException(status_code=400, detail="角色形象不能为空")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="角色形象不能超过10MB")
+    try:
+        persona = save_persona_avatar(persona_id, content, suffix)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return persona.public_dict()
+
+
+@app.delete("/v1/personas/{persona_id}")
+def delete_custom_persona(persona_id: str, request: Request) -> dict:
+    try:
+        delete_persona(persona_id)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    request.app.state.scene_knowledge.delete_scene(persona_id)
+    return {"deleted": True, "persona_id": persona_id}
+
+
+@app.get("/v1/knowledge-bases")
+def get_knowledge_bases(request: Request) -> dict:
+    items: list[dict] = []
+    for metadata in request.app.state.course_imports.list_imports():
+        import_id = str(metadata.get("import_id", ""))
+        rag_status = request.app.state.rag.status(import_id)
+        items.append(
+            {
+                "knowledge_base_id": import_id,
+                "title": str(metadata.get("filename", "已导入资料")),
+                "description": (
+                    f"{metadata.get('page_count', 0)} 页 · "
+                    f"{len(metadata.get('chapters', []))} 个章节"
+                ),
+                "indexed": bool(rag_status.get("indexed")),
+                "backend": rag_status.get("backend", RAG_BACKEND),
+                "persona_ids": request.app.state.scene_knowledge.scenes_for(import_id),
+            }
+        )
+    return {"knowledge_bases": items}
+
+
+@app.delete("/v1/personas/{persona_id}/knowledge-bases/{knowledge_base_id}")
+def remove_scene_knowledge(
+    persona_id: str, knowledge_base_id: str, request: Request
+) -> dict:
+    try:
+        get_persona(persona_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    removed = request.app.state.scene_knowledge.unbind(persona_id, knowledge_base_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="当前场景没有这份知识资料")
+    return {"removed": True, "persona_id": persona_id, "knowledge_base_id": knowledge_base_id}
+
+
 @app.get("/health/float")
 async def float_health(request: Request) -> dict:
     if request.app.state.float_client is None:
@@ -478,6 +709,7 @@ def get_profile(user_id: str, request: Request) -> dict:
 async def create_course_import(
     request: Request,
     filename: str = Query(default="uploaded.pdf", min_length=1, max_length=255),
+    persona_id: str = Query(default="teacher", min_length=1, max_length=48),
 ) -> dict:
     """Persist one full source PDF and inspect its local chapter structure."""
     content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
@@ -492,12 +724,15 @@ async def create_course_import(
         if len(buffer) > MAX_PDF_BYTES:
             raise HTTPException(status_code=413, detail="PDF超过150MB，当前暂不支持")
     try:
-        return await asyncio.to_thread(
+        get_persona(persona_id)
+        record = await asyncio.to_thread(
             request.app.state.course_imports.create,
             bytes(buffer),
             filename=filename,
         )
-    except CourseImportError as exc:
+        request.app.state.scene_knowledge.bind(persona_id, str(record["import_id"]))
+        return record
+    except (CourseImportError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -880,8 +1115,92 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
     retrieval_results: list[dict] = []
     retrieval_context = ""
     retrieval_info: dict | None = None
+    try:
+        persona = get_persona(payload.persona_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if payload.lesson_id != "default" and persona.persona_id != "teacher":
+        raise HTTPException(status_code=409, detail="固定课程目前只支持教师角色")
+    web_search_allowed = bool(
+        payload.enable_web_search and persona.web_search_available
+    )
     course_imports = getattr(request.app.state, "course_imports", None)
     rag = getattr(request.app.state, "rag", None)
+    scene_knowledge_store = getattr(request.app.state, "scene_knowledge", None)
+    scene_knowledge_ids = (
+        scene_knowledge_store.list(persona.persona_id)
+        if scene_knowledge_store is not None
+        else ([payload.knowledge_base_id] if payload.knowledge_base_id else [])
+    )
+    indexed_knowledge_ids = [
+        import_id for import_id in scene_knowledge_ids
+        if rag is not None and bool(rag.status(import_id).get("indexed"))
+    ]
+
+    tool_decision = ToolRouteDecision(
+        route="direct",
+        reason="固定课程或兼容模式不需要Agent工具路由",
+        source="fallback",
+    )
+    router_ms = 0.0
+    should_route_tools = (
+        payload.lesson_id == "default"
+        and payload.lesson_action in {"user", "question"}
+    )
+    if should_route_tools and hasattr(request.app.state.runtime, "route_tools"):
+        router_started = time.perf_counter()
+        try:
+            tool_decision = await asyncio.to_thread(
+                request.app.state.runtime.route_tools,
+                user_id=payload.user_id,
+                thread_id=thread_id,
+                user_text=payload.text,
+                persona_id=persona.persona_id,
+                persona_name=persona.name,
+                has_knowledge_base=bool(indexed_knowledge_ids),
+                allow_web=web_search_allowed,
+            )
+            router_ms = _elapsed_ms(router_started)
+        except (LLMResponseFormatError, LLMProviderError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "Agent工具路由暂时不可用，请稍后重试。"
+                    "本次没有调用RAG、联网搜索、TTS或FLOAT。"
+                ),
+            ) from exc
+    elif should_route_tools:
+        # Compatibility for lightweight test/runtime adapters that predate
+        # the routing graph.
+        if web_search_allowed:
+            tool_decision = ToolRouteDecision(
+                route="official_web",
+                reason="兼容模式沿用已授权的官网检索",
+                source="fallback",
+            )
+        elif indexed_knowledge_ids:
+            tool_decision = ToolRouteDecision(
+                route="local_rag",
+                reason="兼容模式沿用已选择的本地知识库",
+                source="fallback",
+            )
+
+    use_local_rag = tool_decision.route in {"local_rag", "rag_and_web"}
+    use_official_web = tool_decision.route in {"official_web", "rag_and_web"}
+    web_results: list[dict] = []
+    web_context = ""
+    official_web = getattr(request.app.state, "official_web", None)
+    if use_official_web and web_search_allowed and official_web is not None:
+        web_results = await asyncio.to_thread(
+            official_web.search,
+            persona.persona_id,
+            tool_decision.search_query or payload.text,
+            persona.allowed_web_domains,
+            2,
+            persona.web_seed_urls,
+        )
+        web_context = format_web_context(web_results)
+    provider_web_search = use_official_web and web_search_allowed and not web_results
     published_course = (
         course_imports.published_course_record(payload.lesson_id)
         if course_imports is not None
@@ -916,6 +1235,30 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             ),
             "import_id": import_id,
         }
+    elif (
+        payload.lesson_id == "default"
+        and use_local_rag
+        and indexed_knowledge_ids
+        and rag is not None
+    ):
+        combined_results: list[dict] = []
+        for import_id in indexed_knowledge_ids:
+            combined_results.extend(
+                await asyncio.to_thread(rag.search, import_id, payload.text, top_k=3)
+            )
+        retrieval_results = sorted(
+            combined_results,
+            key=lambda item: float(item.get("score", 0.0) or 0.0),
+            reverse=True,
+        )[:5]
+        rag_status = rag.status(indexed_knowledge_ids[0])
+        retrieval_context = format_retrieval_context(retrieval_results)
+        retrieval_info = {
+            "used": bool(retrieval_results),
+            "indexed": True,
+            "backend": str(rag_status.get("backend", RAG_BACKEND)),
+            "import_ids": indexed_knowledge_ids,
+        }
     graph_started = time.perf_counter()
     try:
         result = await asyncio.to_thread(
@@ -926,6 +1269,10 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             text=payload.text,
             lesson_action=payload.lesson_action,
             retrieval_context=retrieval_context,
+            persona_prompt=persona.system_prompt,
+            enable_web_search=provider_web_search,
+            allowed_web_domains=persona.allowed_web_domains,
+            web_context=web_context,
         )
     except LLMResponseFormatError as exc:
         raise HTTPException(
@@ -943,6 +1290,13 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     graph_ms = _elapsed_ms(graph_started)
+    effective_speech_rate = min(
+        1.4,
+        max(
+            0.6,
+            float(result["speech_rate"]) * float(persona.speech_rate_multiplier),
+        ),
+    )
     conversations = getattr(request.app.state, "conversations", None)
     if conversations is not None and payload.lesson_id != "default":
         old_thread_id = conversations.replace_temporary_thread(
@@ -976,10 +1330,29 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             request=request,
             text=result["response_text"],
             emotion=result["emotion"],
-            speech_rate=result["speech_rate"],
+            speech_rate=effective_speech_rate,
             synthesize_audio=payload.synthesize_audio,
             render_video=payload.render_video,
             cache_scope=cache_scope,
+            reference_image=persona_reference_image(
+                persona,
+                Path(getattr(request.app.state.settings, "project_root", Path.cwd())),
+                Path(
+                    getattr(
+                        request.app.state.settings,
+                        "float_reference_image",
+                        getattr(
+                            request.app.state.settings,
+                            "avatar_reference_image",
+                            Path.cwd() / "teacher.png",
+                        ),
+                    )
+                ),
+            ),
+            tts_voice=_persona_tts_voice(
+                request.app.state.settings, persona.persona_id
+            ),
+            tts_instruction=persona.tts_instruction,
         )
         if media_segments:
             audio = media_segments[0]["audio"]
@@ -994,6 +1367,7 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
     lesson = get_lesson(payload.lesson_id)
     teaching_state = _teaching_state_payload(result, lesson)
     timings = {
+        "router_ms": router_ms,
         "graph_ms": graph_ms,
         **media_timings,
         "request_ms": _elapsed_ms(request_started),
@@ -1002,7 +1376,7 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
         thread_id=thread_id,
         reply_text=result["response_text"],
         emotion=result["emotion"],
-        speech_rate=result["speech_rate"],
+        speech_rate=effective_speech_rate,
         profile=result["profile"],
         teaching_state=teaching_state,
         audio=audio,
@@ -1018,8 +1392,26 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
                 "snippet": item["text"][:220],
             }
             for item in retrieval_results
-        ],
-        retrieval=retrieval_info,
+        ] + [
+            {
+                "title": item["title"],
+                "url": item["url"],
+                "source_type": "web",
+                "snippet": item["text"][:220],
+            }
+            for item in web_results
+        ] + list(result.get("web_sources", [])),
+        retrieval={
+            **(retrieval_info or {}),
+            "agent_route": tool_decision.route,
+            "agent_route_reason": tool_decision.reason,
+            "agent_route_source": tool_decision.source,
+            "agent_route_confidence": tool_decision.confidence,
+            "web_search_allowed": web_search_allowed,
+            "web_search_enabled": use_official_web and web_search_allowed,
+            "allowed_web_domains": list(persona.allowed_web_domains),
+            "official_pages": len(web_results),
+        },
     )
     if conversations is not None and payload.lesson_id == "default":
         visible_user_text = (
@@ -1034,6 +1426,7 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             assistant_text=result["response_text"],
             emotion=result["emotion"],
             teaching_state=teaching_state,
+            persona_id=persona.persona_id,
         )
     _record_pipeline_event(
         request,
@@ -1052,6 +1445,10 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
 async def retry_media(payload: MediaRequest, request: Request) -> MediaResponse:
     """Regenerate media from an existing reply without invoking LangGraph/LLM."""
     request_started = time.perf_counter()
+    try:
+        persona = get_persona(payload.persona_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     segments, timings, media_error = await _build_media_segments(
         request=request,
         text=payload.text,
@@ -1059,6 +1456,25 @@ async def retry_media(payload: MediaRequest, request: Request) -> MediaResponse:
         speech_rate=payload.speech_rate,
         synthesize_audio=False,
         render_video=payload.render_video,
+        reference_image=persona_reference_image(
+            persona,
+            Path(getattr(request.app.state.settings, "project_root", Path.cwd())),
+            Path(
+                getattr(
+                    request.app.state.settings,
+                    "float_reference_image",
+                    getattr(
+                        request.app.state.settings,
+                        "avatar_reference_image",
+                        Path.cwd() / "teacher.png",
+                    ),
+                )
+            ),
+        ),
+        tts_voice=_persona_tts_voice(
+            request.app.state.settings, persona.persona_id
+        ),
+        tts_instruction=persona.tts_instruction,
     )
     timings["graph_ms"] = 0.0
     timings["request_ms"] = _elapsed_ms(request_started)
@@ -1074,6 +1490,73 @@ async def retry_media(payload: MediaRequest, request: Request) -> MediaResponse:
         timings=timings,
         media_error=media_error,
     )
+
+
+@app.post("/v1/video-exports")
+async def create_video_export(payload: VideoExportRequest, request: Request) -> dict:
+    """Join validated FLOAT/course-cache segments without invoking any model."""
+    source_paths = [
+        await _video_path_from_public_url(request, url)
+        for url in payload.video_urls
+    ]
+    export_id = uuid.uuid4().hex
+    export_root = _video_export_root(request.app.state.settings)
+    manifest = export_root / f"{export_id}.ffconcat"
+    output = export_root / f"{export_id}.mp4"
+    lines = []
+    for source in source_paths:
+        escaped = source.as_posix().replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "concat", "-safe", "0", "-i", str(manifest),
+                "-c", "copy", "-movflags", "+faststart", str(output),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(status_code=500, detail=f"视频导出失败：{exc}") from exc
+    finally:
+        manifest.unlink(missing_ok=True)
+    if result.returncode != 0 or not output.is_file():
+        output.unlink(missing_ok=True)
+        message = (result.stderr or "FFmpeg未生成输出文件").strip()[-800:]
+        raise HTTPException(status_code=500, detail=f"视频合并失败：{message}")
+    safe_name = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "-", payload.filename).strip("-.")
+    if not safe_name.lower().endswith(".mp4"):
+        safe_name = f"{safe_name or 'avatar-video'}.mp4"
+    return {
+        "export_id": export_id,
+        "video_url": f"/v1/video-exports/{export_id}/media?filename={safe_name}",
+        "filename": safe_name,
+        "segment_count": len(source_paths),
+    }
+
+
+@app.get("/v1/video-exports/{export_id}/media")
+def get_video_export(
+    export_id: str,
+    request: Request,
+    filename: str = Query(default="avatar-video.mp4", min_length=1, max_length=120),
+) -> FileResponse:
+    try:
+        normalized = uuid.UUID(export_id).hex
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid export id") from exc
+    path = (_video_export_root(request.app.state.settings) / f"{normalized}.mp4").resolve()
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="导出视频不存在")
+    safe_name = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "-", filename).strip("-.")
+    if not safe_name.lower().endswith(".mp4"):
+        safe_name = f"{safe_name or 'avatar-video'}.mp4"
+    return FileResponse(path, media_type="video/mp4", filename=safe_name)
 
 
 @app.get("/v1/video-jobs/{job_id}")
@@ -1106,38 +1589,7 @@ async def get_video_job(job_id: str, request: Request) -> dict:
 
 @app.get("/v1/video-jobs/{job_id}/media")
 async def get_video_media(job_id: str, request: Request) -> FileResponse:
-    if request.app.state.float_client is None:
-        request.app.state.float_client = build_float_client(request.app.state.settings)
-    try:
-        job = await asyncio.to_thread(request.app.state.float_client.get_job, job_id)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"FLOAT job query failed: {exc}")
-    if job.status != "completed" or not job.video_path:
-        raise HTTPException(status_code=409, detail="Video is not ready")
-    settings = request.app.state.settings
-    if settings.float_transfer_mode == "upload":
-        path = _downloaded_video_path(settings, job_id)
-        locks = getattr(request.app.state, "video_download_locks", None)
-        if locks is None:
-            locks = {}
-            request.app.state.video_download_locks = locks
-        download_lock = locks.setdefault(job_id, asyncio.Lock())
-        async with download_lock:
-            if not path.is_file():
-                try:
-                    await asyncio.to_thread(
-                        request.app.state.float_client.download_video,
-                        job_id,
-                        path,
-                    )
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=502,
-                        detail=f"FLOAT video download failed: {exc}",
-                    ) from exc
-        path = _validated_video_path(settings, str(path))
-    else:
-        path = _validated_video_path(settings, job.video_path)
+    path = await _local_video_for_job(request, job_id)
     cache_jobs = getattr(request.app.state, "course_media_jobs", {})
     cache_id = cache_jobs.get(job_id)
     course_cache = getattr(request.app.state, "course_media_cache", None)
@@ -1167,20 +1619,49 @@ def get_course_media(cache_id: str, request: Request) -> FileResponse:
     return FileResponse(path, media_type="video/mp4")
 
 
-@app.get("/v1/avatar/reference")
-def get_avatar_reference(request: Request) -> FileResponse:
-    path = request.app.state.settings.avatar_reference_image.resolve()
+@app.get("/v1/personas/{persona_id}/avatar/reference")
+def get_persona_avatar_reference(persona_id: str, request: Request) -> FileResponse:
+    try:
+        persona = get_persona(persona_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    path = persona_reference_image(
+        persona,
+        request.app.state.settings.project_root,
+        request.app.state.settings.avatar_reference_image,
+    )
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Reference image is unavailable")
     return FileResponse(path)
 
 
-@app.get("/v1/avatar/idle")
-def get_avatar_idle_video(request: Request) -> FileResponse:
-    path = request.app.state.settings.avatar_idle_video.resolve()
+@app.get("/v1/personas/{persona_id}/avatar/idle")
+def get_persona_avatar_idle_video(persona_id: str, request: Request) -> FileResponse:
+    try:
+        persona = get_persona(persona_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if persona.idle_video:
+        path = (
+            request.app.state.settings.project_root / persona.idle_video
+        ).resolve()
+    elif persona.persona_id == "teacher":
+        path = request.app.state.settings.avatar_idle_video.resolve()
+    else:
+        raise HTTPException(status_code=404, detail="This persona uses a static idle image")
     if not path.is_file() or path.suffix.lower() != ".mp4":
         raise HTTPException(status_code=404, detail="Idle video is unavailable")
     return FileResponse(path, media_type="video/mp4")
+
+
+@app.get("/v1/avatar/reference")
+def get_avatar_reference(request: Request) -> FileResponse:
+    return get_persona_avatar_reference("teacher", request)
+
+
+@app.get("/v1/avatar/idle")
+def get_avatar_idle_video(request: Request) -> FileResponse:
+    return get_persona_avatar_idle_video("teacher", request)
 
 
 # In production FastAPI serves the compiled React app from the same port. During

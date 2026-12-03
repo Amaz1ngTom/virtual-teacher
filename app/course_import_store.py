@@ -402,6 +402,19 @@ class CourseImportStore:
                 continue
         return records
 
+    def list_imports(self) -> list[dict[str, Any]]:
+        """List imported PDFs as selectable knowledge bases."""
+        imports: list[dict[str, Any]] = []
+        for directory in sorted(self.root.iterdir() if self.root.is_dir() else []):
+            if not directory.is_dir() or not _IMPORT_ID_RE.fullmatch(directory.name):
+                continue
+            try:
+                metadata = self.get(directory.name)
+            except CourseImportError:
+                continue
+            imports.append(metadata)
+        return imports
+
     def published_course_record(self, lesson_id: str) -> dict[str, Any] | None:
         return next(
             (
