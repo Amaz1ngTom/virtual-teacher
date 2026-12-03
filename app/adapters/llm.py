@@ -6,12 +6,14 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
+import dashscope
 from openai import BadRequestError, OpenAI
 
 from app.llm_trace import LLMTraceWriter
 from app.lessons import LessonConcept
-from app.models import EvaluationPlan, ReplyPlan
+from app.models import EvaluationPlan, ReplyPlan, ToolRouteDecision
 from app.prompts import (
     build_chat_system_prompt,
     build_concept_system_prompt,
@@ -19,6 +21,7 @@ from app.prompts import (
     build_lecture_section_system_prompt,
     build_summary_system_prompt,
     build_dynamic_lecture_system_prompt,
+    build_tool_router_system_prompt,
 )
 
 
@@ -31,12 +34,28 @@ class LLMProviderError(RuntimeError):
 
 
 class TeachingLLM(Protocol):
+    def route_tools(
+        self,
+        *,
+        user_text: str,
+        recent_messages: list[dict[str, str]],
+        persona_id: str,
+        persona_name: str,
+        has_knowledge_base: bool,
+        allow_web: bool,
+        available_routes: tuple[str, ...],
+    ) -> ToolRouteDecision: ...
+
     def generate(
         self,
         user_text: str,
         profile: dict[str, Any],
         recent_messages: list[dict[str, str]],
         source_context: str = "",
+        persona_prompt: str = "",
+        enable_web_search: bool = False,
+        allowed_web_domains: tuple[str, ...] = (),
+        web_context: str = "",
     ) -> ReplyPlan: ...
 
     def present_concept(
@@ -96,12 +115,35 @@ class RuleBasedTeachingLLM:
     account is configured. It is intentionally not presented as the final AI.
     """
 
+    def route_tools(
+        self,
+        *,
+        user_text: str,
+        recent_messages: list[dict[str, str]],
+        persona_id: str,
+        persona_name: str,
+        has_knowledge_base: bool,
+        allow_web: bool,
+        available_routes: tuple[str, ...],
+    ) -> ToolRouteDecision:
+        del recent_messages, persona_id, persona_name, has_knowledge_base, allow_web
+        return ToolRouteDecision(
+            route="direct",
+            reason=f"离线规则模式未调用分类模型：{user_text[:30]}",
+            source="fallback",
+            confidence=0.5,
+        ).normalized(set(available_routes))
+
     def generate(
         self,
         user_text: str,
         profile: dict[str, Any],
         recent_messages: list[dict[str, str]],
         source_context: str = "",
+        persona_prompt: str = "",
+        enable_web_search: bool = False,
+        allowed_web_domains: tuple[str, ...] = (),
+        web_context: str = "",
     ) -> ReplyPlan:
         update: dict[str, Any] = {}
         text = user_text.strip()
@@ -241,6 +283,9 @@ class QwenTeachingLLM:
         base_url: str,
         api_key: str,
         model: str,
+        router_model: str = "qwen-flash",
+        web_model: str = "qwen-flash",
+        web_base_url: str = "",
         timeout: int = 90,
         debug: bool = False,
         log_dir: Path | None = None,
@@ -256,6 +301,13 @@ class QwenTeachingLLM:
             timeout=timeout,
         )
         self.model = model
+        self.router_model = router_model or model
+        self.web_model = web_model or model
+        self.web_client = dashscope.Client(
+            api_key=api_key,
+            base_url=web_base_url or None,
+            timeout=timeout,
+        )
         self.trace = LLMTraceWriter(
             enabled=debug,
             directory=log_dir or Path.cwd() / "logs",
@@ -283,27 +335,56 @@ class QwenTeachingLLM:
         system_prompt: str,
         recent_messages: list[dict[str, str]],
         temperature: float = 0.3,
+        enable_web_search: bool = False,
+        allowed_web_domains: tuple[str, ...] = (),
+        web_context: str = "",
+        model_override: str = "",
     ) -> dict[str, Any]:
         messages = [{"role": "system", "content": system_prompt}]
         messages.extend(recent_messages[-8:])
+        extra_body: dict[str, Any] = {"enable_thinking": False}
+        if enable_web_search:
+            extra_body["enable_search"] = True
+            search_options: dict[str, Any] = {
+                "search_strategy": "turbo",
+                "enable_source": True,
+                "forced_search": True,
+            }
+            if allowed_web_domains:
+                search_options["assigned_site_list"] = list(allowed_web_domains)
+            extra_body["search_options"] = search_options
         request = {
-            "model": self.model,
+            "model": model_override or (
+                self.web_model if enable_web_search else self.model
+            ),
             "messages": messages,
             "temperature": temperature,
             "response_format": {"type": "json_object"},
-            "extra_body": {"enable_thinking": False},
+            "extra_body": extra_body,
         }
         call_id = uuid.uuid4().hex
         started = time.perf_counter()
         used_json_mode = True
         try:
-            try:
-                completion = self.client.chat.completions.create(**request)
-            except BadRequestError:
-                used_json_mode = False
-                fallback_request = dict(request)
-                fallback_request.pop("response_format")
-                completion = self.client.chat.completions.create(**fallback_request)
+            if enable_web_search and hasattr(self, "web_client"):
+                search_options = dict(extra_body["search_options"])
+                completion = self.web_client.chat.completions.create(
+                    model=self.web_model,
+                    messages=messages,
+                    temperature=temperature,
+                    response_format={"type": "json_object"},
+                    enable_search=True,
+                    search_options=search_options,
+                    enable_thinking=False,
+                )
+            else:
+                try:
+                    completion = self.client.chat.completions.create(**request)
+                except BadRequestError:
+                    used_json_mode = False
+                    fallback_request = dict(request)
+                    fallback_request.pop("response_format")
+                    completion = self.client.chat.completions.create(**fallback_request)
         except Exception as exc:
             self.trace.write(
                 {
@@ -317,6 +398,26 @@ class QwenTeachingLLM:
             raise LLMProviderError(f"教学模型调用失败: {exc}") from exc
 
         response = self._response_record(completion)
+        authoritative_sources: list[dict[str, Any]] = []
+        search_info = getattr(completion, "search_info", None)
+        for item in list(getattr(search_info, "search_results", None) or [])[:8]:
+            url = str(getattr(item, "url", "") or "").strip()
+            hostname = (urlparse(url).hostname or "").lower()
+            if not url or (
+                allowed_web_domains
+                and not any(
+                    hostname == domain or hostname.endswith(f".{domain}")
+                    for domain in allowed_web_domains
+                )
+            ):
+                continue
+            authoritative_sources.append(
+                {
+                    "title": str(getattr(item, "title", "官网来源") or "官网来源"),
+                    "url": url,
+                    "source_type": "web",
+                }
+            )
         self.trace.write(
             {
                 "call_id": call_id,
@@ -343,7 +444,46 @@ class QwenTeachingLLM:
             data = data[0]
         if not isinstance(data, dict):
             raise LLMResponseFormatError("语言模型返回的 JSON 顶层必须是对象")
+        if enable_web_search and hasattr(self, "web_client"):
+            # Never trust a model-generated URL when the provider returned
+            # structured search results. Empty means no official source was found.
+            data["web_sources"] = authoritative_sources
         return data
+
+    def route_tools(
+        self,
+        *,
+        user_text: str,
+        recent_messages: list[dict[str, str]],
+        persona_id: str,
+        persona_name: str,
+        has_knowledge_base: bool,
+        allow_web: bool,
+        available_routes: tuple[str, ...],
+    ) -> ToolRouteDecision:
+        messages = [*recent_messages[-6:]]
+        messages.append({"role": "user", "content": user_text})
+        data = self._complete_json(
+            operation="tool_route",
+            system_prompt=build_tool_router_system_prompt(
+                persona_id=persona_id,
+                persona_name=persona_name,
+                has_knowledge_base=has_knowledge_base,
+                allow_web=allow_web,
+                available_routes=available_routes,
+            ),
+            recent_messages=messages,
+            temperature=0.0,
+            model_override=getattr(self, "router_model", self.model),
+        )
+        route = self._required_text(data, "route")
+        return ToolRouteDecision(
+            route=route,
+            reason=str(data.get("reason", "模型完成工具路线判断")),
+            source="model",
+            confidence=data.get("confidence", 0.8),
+            search_query=str(data.get("search_query", "")),
+        ).normalized(set(available_routes))
 
     def generate(
         self,
@@ -351,11 +491,20 @@ class QwenTeachingLLM:
         profile: dict[str, Any],
         recent_messages: list[dict[str, str]],
         source_context: str = "",
+        persona_prompt: str = "",
+        enable_web_search: bool = False,
+        allowed_web_domains: tuple[str, ...] = (),
+        web_context: str = "",
     ) -> ReplyPlan:
         data = self._complete_json(
             operation="chat",
-            system_prompt=build_chat_system_prompt(profile, source_context),
+            system_prompt=build_chat_system_prompt(
+                profile, source_context, persona_prompt,
+                enable_web_search or bool(web_context.strip()), web_context,
+            ),
             recent_messages=recent_messages,
+            enable_web_search=enable_web_search,
+            allowed_web_domains=allowed_web_domains,
         )
         reply_text = self._required_text(data, "reply_text")
         allowed_keys = {"name", "speech_rate", "teaching_style", "favorite_topics"}
@@ -367,11 +516,39 @@ class QwenTeachingLLM:
             for key, value in raw_update.items()
             if key in allowed_keys
         }
+        raw_sources = data.get("web_sources", [])
+        web_sources: list[dict[str, Any]] = []
+        if isinstance(raw_sources, list):
+            for item in raw_sources[:5]:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url", "")).strip()
+                if not url.startswith(("https://", "http://")):
+                    continue
+                hostname = (urlparse(url).hostname or "").lower()
+                if allowed_web_domains and not any(
+                    hostname == domain or hostname.endswith(f".{domain}")
+                    for domain in allowed_web_domains
+                ):
+                    continue
+                web_sources.append(
+                    {
+                        "title": str(item.get("title", "联网来源")).strip(),
+                        "url": url,
+                        "source_type": "web",
+                    }
+                )
+        if enable_web_search and not web_sources and not web_context.strip():
+            reply_text = (
+                "当前没有从限定的官方网站检索到足够资料，因此我暂时不依据模型记忆"
+                "给出结论。你可以换一种问法，或直接查看该机构的官方网站。"
+            )
         return ReplyPlan(
             reply_text=reply_text,
             emotion=data.get("emotion", "neutral"),
             speech_rate=data.get("speech_rate", profile.get("speech_rate", 1.0)),
             memory_update=memory_update,
+            web_sources=web_sources,
         ).normalized()
 
     @staticmethod

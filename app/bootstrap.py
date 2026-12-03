@@ -18,6 +18,9 @@ def build_runtime(settings: Settings | None = None) -> TeachingGraphRuntime:
             base_url=settings.qwen_base_url,
             api_key=settings.qwen_api_key,
             model=settings.qwen_model,
+            router_model=settings.qwen_router_model,
+            web_model=settings.qwen_web_model,
+            web_base_url=settings.qwen_tts_base_url,
             debug=settings.llm_debug,
             log_dir=settings.llm_log_dir,
         )

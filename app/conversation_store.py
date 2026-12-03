@@ -45,6 +45,17 @@ class SQLiteConversationStore:
                 )
                 """
             )
+            columns = {
+                str(row[1])
+                for row in self._connection.execute(
+                    "PRAGMA table_info(conversation_sessions)"
+                ).fetchall()
+            }
+            if "persona_id" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE conversation_sessions "
+                    "ADD COLUMN persona_id TEXT NOT NULL DEFAULT 'teacher'"
+                )
             self._connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_conversation_sessions_user_updated
@@ -92,6 +103,7 @@ class SQLiteConversationStore:
         assistant_text: str,
         emotion: str | None,
         teaching_state: dict[str, Any] | None,
+        persona_id: str = "teacher",
     ) -> None:
         timestamp = _utc_now()
         title_source = user_text or assistant_text
@@ -100,9 +112,10 @@ class SQLiteConversationStore:
                 """
                 INSERT INTO conversation_sessions(
                     thread_id, user_id, title, lesson_id,
-                    teaching_state_json, created_at, updated_at
-                ) VALUES (?, ?, ?, 'default', ?, ?, ?)
+                    persona_id, teaching_state_json, created_at, updated_at
+                ) VALUES (?, ?, ?, 'default', ?, ?, ?, ?)
                 ON CONFLICT(thread_id) DO UPDATE SET
+                    persona_id = excluded.persona_id,
                     teaching_state_json = excluded.teaching_state_json,
                     updated_at = excluded.updated_at
                 """,
@@ -110,6 +123,7 @@ class SQLiteConversationStore:
                     thread_id,
                     user_id,
                     _title_from_text(title_source),
+                    persona_id,
                     json.dumps(teaching_state, ensure_ascii=False)
                     if teaching_state is not None
                     else None,
@@ -139,7 +153,7 @@ class SQLiteConversationStore:
         with self._lock:
             rows = self._connection.execute(
                 """
-                SELECT s.thread_id, s.title, s.created_at, s.updated_at,
+                SELECT s.thread_id, s.title, s.persona_id, s.created_at, s.updated_at,
                        COUNT(m.id) AS message_count
                 FROM conversation_sessions AS s
                 LEFT JOIN conversation_messages AS m ON m.thread_id = s.thread_id
@@ -155,7 +169,7 @@ class SQLiteConversationStore:
         with self._lock:
             session = self._connection.execute(
                 """
-                SELECT thread_id, title, lesson_id, teaching_state_json,
+                SELECT thread_id, title, lesson_id, persona_id, teaching_state_json,
                        created_at, updated_at
                 FROM conversation_sessions
                 WHERE user_id = ? AND thread_id = ?

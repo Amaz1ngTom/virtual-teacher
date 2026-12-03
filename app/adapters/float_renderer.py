@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import threading
 import time
+import mimetypes
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +41,7 @@ class FloatWorkerClient:
         if transfer_mode not in {"path", "upload"}:
             raise ValueError("FLOAT transfer_mode must be 'path' or 'upload'")
         self.transfer_mode = transfer_mode
+        self._reference_upload_cache: dict[tuple[str, int, int], str] = {}
         self.session = session or requests.Session()
 
     def _safe_get(self, url: str, *, timeout: float, **kwargs: Any) -> Any:
@@ -91,6 +93,36 @@ class FloatWorkerClient:
         if self.transfer_mode == "upload":
             if not audio_path.is_file():
                 raise FileNotFoundError(f"Audio file does not exist: {audio_path}")
+            if not reference_image.is_file():
+                raise FileNotFoundError(
+                    f"Reference image does not exist: {reference_image}"
+                )
+            resolved_reference = reference_image.resolve()
+            reference_stat = resolved_reference.stat()
+            cache_key = (
+                str(resolved_reference),
+                reference_stat.st_mtime_ns,
+                reference_stat.st_size,
+            )
+            reference_id = self._reference_upload_cache.get(cache_key)
+            if reference_id is None:
+                content_type = mimetypes.guess_type(resolved_reference.name)[0]
+                if content_type not in {"image/png", "image/jpeg", "image/webp"}:
+                    raise ValueError("Reference image must be PNG, JPEG or WebP")
+                with resolved_reference.open("rb") as image:
+                    reference_response = self.session.post(
+                        f"{self.base_url}/v1/reference-images",
+                        data=image,
+                        headers={
+                            "Content-Type": content_type,
+                            "Connection": "close",
+                        },
+                        timeout=max(self.timeout_seconds, 30.0),
+                    )
+                reference_response.raise_for_status()
+                reference_id = str(reference_response.json()["reference_id"])
+                self._reference_upload_cache = {cache_key: reference_id}
+            controls["reference_id"] = reference_id
             with audio_path.open("rb") as audio:
                 response = self.session.post(
                     f"{self.base_url}/v1/jobs/upload",

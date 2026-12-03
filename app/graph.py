@@ -9,7 +9,9 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 
 from app.adapters.llm import TeachingLLM
+from app.agent_router import AgentToolRouter
 from app.lessons import get_lesson
+from app.models import ToolRouteDecision
 from app.profile_store import SQLiteProfileStore
 
 
@@ -34,7 +36,12 @@ class TeachingState(MessagesState, total=False):
     dynamic_topic: str
     dynamic_section_index: int
     retrieval_context: str
+    persona_prompt: str
+    enable_web_search: bool
+    allowed_web_domains: tuple[str, ...]
+    web_context: str
     dynamic_section_total: int
+    web_sources: list[dict[str, Any]]
 
 
 def _message_dicts(messages: list[Any]) -> list[dict[str, str]]:
@@ -137,6 +144,7 @@ class TeachingGraphRuntime:
         self.checkpointer = SqliteSaver(self._checkpoint_connection)
         self.profiles = profiles
         self.llm = llm
+        self.tool_router = AgentToolRouter(llm)
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -171,6 +179,10 @@ class TeachingGraphRuntime:
                 profile=state.get("profile", {}),
                 recent_messages=_message_dicts(state.get("messages", [])),
                 source_context=state.get("retrieval_context", ""),
+                persona_prompt=state.get("persona_prompt", ""),
+                enable_web_search=bool(state.get("enable_web_search", False)),
+                allowed_web_domains=tuple(state.get("allowed_web_domains", ())),
+                web_context=state.get("web_context", ""),
             )
             return {
                 "messages": [{"role": "assistant", "content": plan.reply_text}],
@@ -179,6 +191,7 @@ class TeachingGraphRuntime:
                 "speech_rate": plan.speech_rate,
                 "memory_update": plan.memory_update,
                 "media_cache_scope": "",
+                "web_sources": plan.web_sources,
             }
 
         def dynamic_lecture(state: TeachingState) -> dict[str, Any]:
@@ -609,6 +622,10 @@ class TeachingGraphRuntime:
         text: str,
         lesson_action: str = "user",
         retrieval_context: str = "",
+        persona_prompt: str = "",
+        enable_web_search: bool = False,
+        allowed_web_domains: tuple[str, ...] = (),
+        web_context: str = "",
     ) -> dict[str, Any]:
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = self.graph.get_state(config)
@@ -623,6 +640,10 @@ class TeachingGraphRuntime:
             "user_text": text,
             "lesson_action": lesson_action,
             "retrieval_context": retrieval_context,
+            "persona_prompt": persona_prompt,
+            "enable_web_search": enable_web_search,
+            "allowed_web_domains": allowed_web_domains,
+            "web_context": web_context,
         }
         if text and lesson_action not in {
             "start", "advance", "dynamic_advance", "dynamic_stop"
@@ -630,6 +651,36 @@ class TeachingGraphRuntime:
             graph_input["messages"] = [{"role": "user", "content": text}]
         result = self.graph.invoke(graph_input, config=config)
         return result
+
+    def route_tools(
+        self,
+        *,
+        user_id: str,
+        thread_id: str,
+        user_text: str,
+        persona_id: str,
+        persona_name: str,
+        has_knowledge_base: bool,
+        allow_web: bool,
+    ) -> ToolRouteDecision:
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = self.graph.get_state(config)
+        existing_user_id = snapshot.values.get("user_id") if snapshot.values else None
+        if existing_user_id and existing_user_id != user_id:
+            raise ValueError(
+                f"thread_id {thread_id!r} already belongs to another user"
+            )
+        recent_messages = _message_dicts(
+            list(snapshot.values.get("messages", [])) if snapshot.values else []
+        )
+        return self.tool_router.route(
+            user_text=user_text,
+            recent_messages=recent_messages,
+            persona_id=persona_id,
+            persona_name=persona_name,
+            has_knowledge_base=has_knowledge_base,
+            allow_web=allow_web,
+        )
 
     def close(self) -> None:
         self.profiles.close()
