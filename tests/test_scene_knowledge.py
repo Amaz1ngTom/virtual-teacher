@@ -45,6 +45,43 @@ class SceneKnowledgeStoreTests(unittest.TestCase):
             self.assertTrue(Path(persona.reference_image or "").is_file())
             delete_persona("campus-guide")
 
+    def test_bundled_persona_preset_is_installed_once_and_stays_deleted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data_dir = root / "data"
+            preset_dir = root / "presets"
+            preset_dir.mkdir()
+            (preset_dir / "demo.png").write_bytes(
+                b"\x89PNG\r\n\x1a\n" + b"preset"
+            )
+            (preset_dir / "demo.json").write_text(
+                """{
+                  "avatar": "demo.png",
+                  "persona": {
+                    "persona_id": "demo-friend",
+                    "name": "演示朋友",
+                    "title": "陪伴角色",
+                    "scene": "聊天",
+                    "description": "测试预设",
+                    "greeting": "你好",
+                    "system_prompt": "自然聊天。",
+                    "accent": "#168ecb"
+                  }
+                }""",
+                encoding="utf-8",
+            )
+
+            configure_persona_store(data_dir, preset_dir)
+            avatar_path = Path(get_persona("demo-friend").reference_image or "")
+            self.assertTrue(avatar_path.is_file())
+            self.assertFalse(get_persona("demo-friend").built_in)
+
+            delete_persona("demo-friend")
+            self.assertFalse(avatar_path.exists())
+            configure_persona_store(data_dir, preset_dir)
+            with self.assertRaisesRegex(ValueError, "Unknown persona"):
+                get_persona("demo-friend")
+
 
 if __name__ == "__main__":
     unittest.main()

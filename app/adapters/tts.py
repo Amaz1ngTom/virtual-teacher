@@ -67,7 +67,7 @@ def build_teacher_instruction(
 
 
 class QwenTTS:
-    """HTTP adapter for Alibaba Model Studio Qwen3-TTS.
+    """HTTP adapter for Alibaba Model Studio speech synthesis models.
 
     The API returns either inline Base64 audio or a temporary OSS URL. Both
     forms are normalized into a persistent local WAV file for FLOAT.
@@ -87,10 +87,13 @@ class QwenTTS:
     ):
         if not api_key:
             raise ValueError("Qwen TTS requires a Model Studio API key")
-        self.endpoint = (
-            base_url.rstrip("/")
-            + "/services/aigc/multimodal-generation/generation"
-        )
+        base_url = base_url.rstrip("/")
+        if model.startswith("qwen-audio-"):
+            self.endpoint = base_url + "/services/audio/tts/SpeechSynthesizer"
+        else:
+            self.endpoint = (
+                base_url + "/services/aigc/multimodal-generation/generation"
+            )
         self.api_key = api_key
         self.model = model
         self.voice = voice
@@ -119,6 +122,24 @@ class QwenTTS:
         instruction = build_teacher_instruction(
             emotion, speech_rate, persona_instruction
         )
+        request_input = {
+            "text": text,
+            "voice": selected_voice,
+            "format": "wav",
+            "sample_rate": 24000,
+        }
+        if self.model.startswith("qwen-audio-"):
+            request_input["instruction"] = instruction
+            request_input["language_hints"] = ["zh"]
+        else:
+            request_input.update(
+                {
+                    "language_type": "Chinese",
+                    "instructions": instruction,
+                    "optimize_instructions": self.optimize_instructions,
+                }
+            )
+
         response = self.session.post(
             self.endpoint,
             headers={
@@ -127,13 +148,7 @@ class QwenTTS:
             },
             json={
                 "model": self.model,
-                "input": {
-                    "text": text,
-                    "voice": selected_voice,
-                    "language_type": "Chinese",
-                    "instructions": instruction,
-                    "optimize_instructions": self.optimize_instructions,
-                },
+                "input": request_input,
             },
             timeout=self.timeout_seconds,
         )

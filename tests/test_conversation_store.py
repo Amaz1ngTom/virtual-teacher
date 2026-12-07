@@ -97,6 +97,46 @@ class ConversationStoreTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_conversation_media_is_linked_to_message_and_cascades_on_delete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteConversationStore(Path(directory) / "conversations.sqlite3")
+            try:
+                message_id = store.record_turn(
+                    user_id="student",
+                    thread_id="thread-media",
+                    user_text="请解释极限",
+                    assistant_text="极限描述函数值的趋近过程。",
+                    emotion="neutral",
+                    speech_rate=0.9,
+                    teaching_state=None,
+                )
+                store.register_media_jobs(
+                    thread_id="thread-media",
+                    message_id=message_id,
+                    media_key="key-a",
+                    segments=[{
+                        "index": 0,
+                        "text": "极限描述函数值的趋近过程。",
+                        "video_job": {"job_id": "job-a"},
+                    }],
+                )
+                row = store.media_by_job("job-a")
+                self.assertIsNotNone(row)
+                store.mark_media_completed(
+                    "job-a", "thread-media/1/video-a.mp4"
+                )
+
+                restored = store.get_session("student", "thread-media")
+                assistant = restored["messages"][-1]
+                self.assertEqual(assistant["id"], message_id)
+                self.assertAlmostEqual(assistant["speech_rate"], 0.9)
+                self.assertEqual(assistant["has_video"], 1)
+
+                self.assertTrue(store.delete_session("student", "thread-media"))
+                self.assertIsNone(store.media_by_job("job-a"))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

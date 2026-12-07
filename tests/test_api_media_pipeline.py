@@ -10,9 +10,19 @@ from types import SimpleNamespace
 from app.adapters.float_renderer import FloatJobResult
 from app.adapters.llm import LLMResponseFormatError
 from app.adapters.tts import TTSResult
-from app.api import ChatRequest, MediaRequest, chat, get_video_media, retry_media
+from app.api import (
+    ChatRequest,
+    MediaRequest,
+    _conversation_media_key,
+    _persona_tts_voice,
+    chat,
+    delete_thread,
+    get_video_media,
+    retry_media,
+)
 from app.course_media_cache import CourseMediaCache
 from app.conversation_store import SQLiteConversationStore
+from app.personas import get_persona, persona_reference_image
 
 
 class _FakeRuntime:
@@ -387,6 +397,153 @@ class ApiMediaPipelineTests(unittest.TestCase):
         self.assertIsNone(retried.media_error)
         self.assertGreater(len(retried.media_segments), 0)
         self.assertEqual(retried.timings["graph_ms"], 0.0)
+
+    def test_history_media_cache_hit_skips_tts_and_float(self):
+        class UnexpectedTTS:
+            def synthesize(self, *_args, **_kwargs):
+                raise AssertionError("cached history video must skip TTS")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = self._cache_settings(root)
+            settings.project_root = root
+            settings.tts_mode = "qwen"
+            conversations = SQLiteConversationStore(root / "conversations.sqlite3")
+            try:
+                message_id = conversations.record_turn(
+                    user_id="history-user",
+                    thread_id="history-thread",
+                    user_text="解释极限",
+                    assistant_text="极限描述趋近过程。",
+                    emotion="neutral",
+                    speech_rate=1.0,
+                    teaching_state=None,
+                )
+                persona = get_persona("teacher")
+                reference_image = persona_reference_image(
+                    persona, settings.project_root, settings.float_reference_image
+                )
+                media_key = _conversation_media_key(
+                    settings=settings,
+                    text="极限描述趋近过程。",
+                    emotion="neutral",
+                    speech_rate=1.0,
+                    persona_id="teacher",
+                    tts_voice=_persona_tts_voice(settings, "teacher"),
+                    tts_instruction=persona.tts_instruction,
+                    reference_image=reference_image,
+                )
+                conversations.register_media_jobs(
+                    thread_id="history-thread",
+                    message_id=message_id,
+                    media_key=media_key,
+                    segments=[{
+                        "index": 0,
+                        "text": "极限描述趋近过程。",
+                        "video_job": {"job_id": "history-job"},
+                    }],
+                )
+                row = conversations.media_by_job("history-job")
+                relative_path = (
+                    f"history-thread/{message_id}/{row['media_token']}.mp4"
+                )
+                video_path = root / "outputs" / "conversations" / relative_path
+                video_path.parent.mkdir(parents=True)
+                video_path.write_bytes(b"persisted-history-video")
+                conversations.mark_media_completed("history-job", relative_path)
+
+                state = SimpleNamespace(
+                    settings=settings,
+                    conversations=conversations,
+                    tts=UnexpectedTTS(),
+                    float_client=None,
+                )
+                request = SimpleNamespace(app=SimpleNamespace(state=state))
+                response = asyncio.run(retry_media(MediaRequest(
+                    text="极限描述趋近过程。",
+                    emotion="neutral",
+                    speech_rate=1.0,
+                    persona_id="teacher",
+                    user_id="history-user",
+                    thread_id="history-thread",
+                    message_id=message_id,
+                ), request))
+
+                self.assertEqual(response.timings["cache_hits"], 1)
+                self.assertTrue(response.media_segments[0]["cache_hit"])
+                self.assertIn(
+                    row["media_token"], response.media_segments[0]["video_url"]
+                )
+                self.assertIsNone(state.float_client)
+            finally:
+                conversations.close()
+
+    def test_deleting_conversation_removes_its_media_but_keeps_course_cache(self):
+        class RuntimeWithDelete:
+            deleted = None
+
+            def delete_thread(self, *, user_id, thread_id):
+                self.deleted = (user_id, thread_id)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conversations = SQLiteConversationStore(root / "conversations.sqlite3")
+            try:
+                message_id = conversations.record_turn(
+                    user_id="history-user",
+                    thread_id="history-thread",
+                    user_text="问题",
+                    assistant_text="回答",
+                    emotion="neutral",
+                    teaching_state=None,
+                )
+                conversations.register_media_jobs(
+                    thread_id="history-thread",
+                    message_id=message_id,
+                    media_key="history-key",
+                    segments=[{
+                        "index": 0,
+                        "text": "回答",
+                        "video_job": {"job_id": "history-job"},
+                    }],
+                )
+                row = conversations.media_by_job("history-job")
+                relative_path = (
+                    f"history-thread/{message_id}/{row['media_token']}.mp4"
+                )
+                conversation_video = (
+                    root / "outputs" / "conversations" / relative_path
+                )
+                conversation_video.parent.mkdir(parents=True)
+                conversation_video.write_bytes(b"conversation-video")
+                conversations.mark_media_completed("history-job", relative_path)
+
+                course_video = root / "outputs" / "course-media" / f"{'a' * 64}.mp4"
+                course_video.parent.mkdir(parents=True)
+                course_video.write_bytes(b"course-video")
+                runtime = RuntimeWithDelete()
+                state = SimpleNamespace(
+                    settings=SimpleNamespace(project_root=root),
+                    conversations=conversations,
+                    runtime=runtime,
+                )
+                request = SimpleNamespace(app=SimpleNamespace(state=state))
+
+                result = delete_thread(
+                    "history-thread", "history-user", request
+                )
+
+                self.assertTrue(result["deleted"])
+                self.assertFalse(conversation_video.exists())
+                self.assertTrue(course_video.exists())
+                self.assertIsNone(
+                    conversations.get_session("history-user", "history-thread")
+                )
+                self.assertEqual(
+                    runtime.deleted, ("history-user", "history-thread")
+                )
+            finally:
+                conversations.close()
 
     def test_tts_receives_pronunciation_text_while_response_keeps_code(self):
         class PronunciationRuntime:

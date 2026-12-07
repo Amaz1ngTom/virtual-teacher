@@ -19,7 +19,7 @@ ROOT_FILES = {
 DOC_FILES = {
     "architecture.md", "asr.md", "course-builder.md", "environment.md",
     "general-avatar-platform-v2.md", "github-about.md", "performance-results.md",
-    "rag.md", "release-checklist.md",
+    "rag.md", "release-checklist.md", "releases/v2.1.0.md",
 }
 DOC_ASSET_FILES = {
     "system-flow-overview.png", "ui-flow-v2/01-teacher-home.png",
@@ -45,7 +45,8 @@ FRONTEND_FILES = {
 ASSET_FILES = {
     "README.md", "example/teacher.svg", "teacher/real-teacher-002.png",
     "teacher/real-teacher-002-float-aligned.png", "personas/nurse-health.png",
-    "personas/jiangnan-admissions.png",
+    "personas/jiangnan-admissions.png", "persona-presets/dafeiyu-test.json",
+    "persona-presets/dafeiyu-test.png",
 }
 DEMO_FILES = {"糖尿病健康教育演示资料.pdf"}
 DEPLOY_FILES = {

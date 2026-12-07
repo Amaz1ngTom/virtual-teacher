@@ -134,14 +134,16 @@ class Settings:
             tts_mode=os.getenv("VT_TTS_MODE", "qwen").strip().lower(),
             qwen_tts_base_url=tts_base_url.rstrip("/"),
             qwen_tts_model=os.getenv(
-                "VT_QWEN_TTS_MODEL", "qwen3-tts-instruct-flash"
+                "VT_QWEN_TTS_MODEL", "qwen-audio-3.1-tts-flash"
             ).strip(),
-            qwen_tts_voice=os.getenv("VT_QWEN_TTS_VOICE", "Cherry").strip(),
+            qwen_tts_voice=os.getenv(
+                "VT_QWEN_TTS_VOICE", "xieshurou_v3.1"
+            ).strip(),
             qwen_tts_nurse_voice=os.getenv(
-                "VT_QWEN_TTS_NURSE_VOICE", "Serena"
+                "VT_QWEN_TTS_NURSE_VOICE", "wenhuaiqing_v3.1"
             ).strip(),
             qwen_tts_jiangnan_voice=os.getenv(
-                "VT_QWEN_TTS_JIANGNAN_VOICE", "Maia"
+                "VT_QWEN_TTS_JIANGNAN_VOICE", "yuxiaoyun_v3.1"
             ).strip(),
             qwen_tts_optimize_instructions=os.getenv(
                 "VT_QWEN_TTS_OPTIMIZE_INSTRUCTIONS", "false"

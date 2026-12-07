@@ -305,6 +305,7 @@ def extract_main_text(page: Any) -> str:
     single-column PDFs keep their original margin while textbook side notes
     are excluded without hard-coding this book's page size.
     """
+    raw_text = clean_page_text(page.extract_text() or "")
     fragments: list[tuple[float, float, str]] = []
 
     def visitor(text, _cm, tm, _font, _font_size):
@@ -315,7 +316,7 @@ def extract_main_text(page: Any) -> str:
     try:
         page.extract_text(visitor_text=visitor)
     except Exception:
-        return clean_page_text(page.extract_text() or "")
+        return raw_text
     if not fragments:
         return ""
 
@@ -345,7 +346,14 @@ def extract_main_text(page: Any) -> str:
         line = _join_fragments(pieces)
         if line:
             lines.append(line)
-    return clean_page_text("\n".join(lines))
+    filtered_text = clean_page_text("\n".join(lines))
+    # Browser-printed PDFs sometimes expose usable text but report transformed
+    # coordinates (often y=0 on later pages). In that case the margin filter
+    # can discard almost the entire page. Fall back only when the filtered
+    # result is clearly too small compared with the underlying text layer.
+    if raw_text and len(filtered_text) < max(80, int(len(raw_text) * 0.60)):
+        return raw_text
+    return filtered_text
 
 
 def detect_headings(text: str, page_number: int) -> list[dict[str, Any]]:

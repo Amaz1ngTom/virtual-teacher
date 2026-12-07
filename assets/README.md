@@ -8,6 +8,7 @@
 | teacher/real-teacher-002-float-aligned.png | 同一人像的裁剪对齐版，用于网页静态展示 |
 | personas/nurse-health.png | AI 生成的健康教育护士虚构形象 |
 | personas/jiangnan-admissions.png | AI 生成的招生讲解员虚构形象，不代表江南大学官方人员 |
+| persona-presets/dafeiyu-test.png | 项目作者提供的 AI 生成测试形象，用于首次安装的可删除陪伴角色预设 |
 | example/teacher.svg | 本项目原创几何占位图，适合纯文本预览，不能作为 FLOAT 人脸输入 |
 
 上述人物都不是现实人物照片。教师原图 PNG 参数记录模型别名 `majicmix7`、
@@ -28,6 +29,9 @@
 原创 SVG 随项目 MIT 许可证提供。
 
 原图保留生成参数供来源追溯。更换人像或叠加其他 LoRA/参考照片时，需重新核对相应权限。
+
+“大肥鱼（测试版）”图片不包含第三方桌宠、动画或原项目人物素材；仅随本项目的人设适配演示使用。
+其生成模型权重未包含在仓库中，图片的权利边界与本节其他 AI 生成示例一致。
 
 ## 待机视频和自己的素材
 

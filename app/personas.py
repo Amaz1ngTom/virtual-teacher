@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -87,6 +88,7 @@ _PERSONA_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{2,47}$")
 _store_dir: Path | None = None
 _custom_personas: dict[str, Persona] = {}
 _lock = threading.RLock()
+_PRESET_STATE_FILE = "installed-presets.json"
 
 
 def _normalize_domains(values: tuple[str, ...] | list[str]) -> tuple[str, ...]:
@@ -107,7 +109,91 @@ def _persona_from_record(record: dict[str, Any]) -> Persona:
     return Persona(**payload)
 
 
-def configure_persona_store(data_dir: Path) -> None:
+def _read_installed_presets(store: Path) -> set[str]:
+    path = store / _PRESET_STATE_FILE
+    if not path.is_file():
+        return set()
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return set()
+    return {
+        str(item) for item in value if isinstance(item, str)
+    } if isinstance(value, list) else set()
+
+
+def _save_installed_presets(store: Path, values: set[str]) -> None:
+    destination = store / _PRESET_STATE_FILE
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(sorted(values), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    temporary.replace(destination)
+
+
+def _install_persona_presets(
+    store: Path,
+    preset_dir: Path | None,
+    loaded: dict[str, Persona],
+) -> tuple[dict[str, Persona], bool]:
+    """Install each bundled preset once while keeping it user-deletable.
+
+    The processed-ID file doubles as a deletion tombstone: deleting a seeded
+    persona removes it from the registry but does not cause it to reappear on
+    the next application restart.
+    """
+    if preset_dir is None:
+        return loaded, False
+    source_dir = Path(preset_dir).resolve()
+    if not source_dir.is_dir():
+        return loaded, False
+
+    installed = _read_installed_presets(store)
+    installed_changed = False
+    registry_changed = False
+    avatars_dir = (store / "avatars").resolve()
+    for definition_path in sorted(source_dir.glob("*.json")):
+        try:
+            definition = json.loads(definition_path.read_text(encoding="utf-8"))
+            record = definition["persona"]
+            persona_id = str(record["persona_id"]).strip().lower()
+            if (
+                not _PERSONA_ID_PATTERN.fullmatch(persona_id)
+                or persona_id in BUILT_IN_PERSONAS
+            ):
+                continue
+            if persona_id not in installed and persona_id not in loaded:
+                avatar_name = Path(str(definition["avatar"])).name
+                avatar_source = (source_dir / avatar_name).resolve()
+                if (
+                    avatar_source.parent != source_dir
+                    or avatar_source.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}
+                    or not avatar_source.is_file()
+                ):
+                    continue
+                avatar_destination = (
+                    avatars_dir / f"{persona_id}{avatar_source.suffix.lower()}"
+                ).resolve()
+                shutil.copy2(avatar_source, avatar_destination)
+                persona_record = {
+                    **record,
+                    "persona_id": persona_id,
+                    "reference_image": str(avatar_destination),
+                }
+                loaded[persona_id] = _persona_from_record(persona_record)
+                registry_changed = True
+            if persona_id not in installed:
+                installed.add(persona_id)
+                installed_changed = True
+        except (KeyError, OSError, TypeError, ValueError):
+            continue
+    if installed_changed:
+        _save_installed_presets(store, installed)
+    return loaded, registry_changed
+
+
+def configure_persona_store(data_dir: Path, preset_dir: Path | None = None) -> None:
     global _store_dir, _custom_personas
     store = (Path(data_dir) / "personas").resolve()
     store.mkdir(parents=True, exist_ok=True)
@@ -123,9 +209,12 @@ def configure_persona_store(data_dir: Path) -> None:
                     loaded[persona.persona_id] = persona
         except (OSError, TypeError, ValueError):
             loaded = {}
+    loaded, registry_changed = _install_persona_presets(store, preset_dir, loaded)
     with _lock:
         _store_dir = store
         _custom_personas = loaded
+        if registry_changed:
+            _save_custom_personas()
 
 
 def _save_custom_personas() -> None:

@@ -13,6 +13,10 @@ interface Message {
   time: string
   emotion?: string
   sources?: RAGSource[]
+  messageId?: number
+  speechRate?: number
+  mediaCacheScope?: string
+  hasVideo?: boolean
 }
 
 interface RAGSource {
@@ -108,6 +112,8 @@ interface ConversationDetail {
     role: Role
     text: string
     emotion?: string | null
+    speech_rate?: number
+    has_video?: boolean
     created_at: string
   }>
 }
@@ -156,6 +162,8 @@ interface ChatResult {
   reply_text: string
   emotion: string
   speech_rate: number
+  message_id?: number | null
+  media_cache_scope?: string
   teaching_state: TeachingState | null
   video_job: VideoJob | null
   media_segments: MediaSegment[]
@@ -205,6 +213,20 @@ interface MediaRetryPayload {
   text: string
   emotion: string
   speechRate: number
+  userId?: string
+  threadId?: string
+  messageId?: number
+  lessonId?: string
+  cacheScope?: string
+}
+
+interface MediaGenerationContext {
+  userId?: string
+  threadId?: string
+  messageId?: number
+  lessonId?: string
+  cacheScope?: string
+  uiMessageId?: string
 }
 
 interface VideoExportResult {
@@ -938,6 +960,9 @@ function App() {
             text: message.text,
             time: messageTime(message.created_at),
             emotion: message.emotion || undefined,
+            messageId: message.role === 'assistant' ? message.id : undefined,
+            speechRate: message.speech_rate || 1,
+            hasVideo: Boolean(message.has_video),
           }))
         : [welcomeMessage('default')])
       setDynamicAutoRun(false)
@@ -992,7 +1017,7 @@ function App() {
   }
 
   const deleteConversation = async (conversationId: string) => {
-    if (busy || !window.confirm('删除这段历史问答？此操作无法撤销。')) return
+    if (busy || !window.confirm('删除这段历史问答及其生成视频？固定课程缓存不会受到影响，此操作无法撤销。')) return
     try {
       await deleteThread(conversationId)
       if (threadIdRef.current === conversationId) {
@@ -1276,10 +1301,18 @@ function App() {
       teachingStateRef.current = result.teaching_state
       setPipelineTimings(result.timings || null)
       setMediaError(result.media_error || '')
+      const responseHasVideo = (result.media_segments || []).some(
+        (segment) => segment.video_job !== null || Boolean(segment.video_url),
+      ) || Boolean(result.video_job)
       setMediaRetry(result.media_error ? {
         text: result.reply_text,
         emotion: result.emotion,
         speechRate: result.speech_rate,
+        userId: lessonId === 'default' && result.message_id ? userId : undefined,
+        threadId: lessonId === 'default' && result.message_id ? result.thread_id : undefined,
+        messageId: lessonId === 'default' ? result.message_id || undefined : undefined,
+        lessonId,
+        cacheScope: result.media_cache_scope || '',
       } : null)
       setMessages((items) => [
         ...items,
@@ -1290,6 +1323,10 @@ function App() {
           time: now(),
           emotion: result.emotion,
           sources: result.sources || [],
+          messageId: result.message_id || undefined,
+          speechRate: result.speech_rate,
+          mediaCacheScope: result.media_cache_scope || '',
+          hasVideo: responseHasVideo,
         },
       ])
 
@@ -1425,6 +1462,11 @@ function App() {
           speech_rate: mediaRetry.speechRate,
           render_video: true,
           persona_id: personaId,
+          user_id: mediaRetry.userId,
+          thread_id: mediaRetry.threadId,
+          message_id: mediaRetry.messageId,
+          lesson_id: mediaRetry.lessonId || lessonId,
+          cache_scope: mediaRetry.cacheScope || '',
         }),
       })
       if (!response.ok) throw new Error(await responseError(response))
@@ -1462,6 +1504,7 @@ function App() {
     emotion: string,
     speechRate: number,
     sourceLabel: string,
+    context: MediaGenerationContext = {},
   ) => {
     const text = rawText.trim()
     if (!text || busy || backend !== 'online' || worker !== 'online') return
@@ -1490,6 +1533,11 @@ function App() {
           speech_rate: speechRate,
           render_video: true,
           persona_id: personaId,
+          user_id: context.userId,
+          thread_id: context.threadId,
+          message_id: context.messageId,
+          lesson_id: context.lessonId || lessonId,
+          cache_scope: context.cacheScope || '',
         }),
       })
       if (!response.ok) throw new Error(await responseError(response))
@@ -1501,7 +1549,16 @@ function App() {
       })
       if (result.media_error) {
         setMediaError(result.media_error)
-        setMediaRetry({ text, emotion, speechRate })
+        setMediaRetry({
+          text,
+          emotion,
+          speechRate,
+          userId: context.userId,
+          threadId: context.threadId,
+          messageId: context.messageId,
+          lessonId: context.lessonId || lessonId,
+          cacheScope: context.cacheScope || '',
+        })
         setStage('error')
         return
       }
@@ -1511,6 +1568,11 @@ function App() {
       if (rendered.length === 0) throw new Error('没有返回可播放的视频任务')
       setVideoSegments(rendered)
       await prepareVideoSegment(rendered, 0)
+      if (context.uiMessageId) {
+        setMessages((items) => items.map((item) => item.id === context.uiMessageId
+          ? { ...item, hasVideo: true }
+          : item))
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : `${sourceLabel}视频生成失败`)
       setStage('error')
@@ -1538,8 +1600,16 @@ function App() {
     await generateTextVideo(
       selectedText,
       message.emotion || 'neutral',
-      1,
+      message.speechRate || 1,
       selection && message.text.includes(selection) ? '选中文字' : '选中回复',
+      {
+        userId: lessonId === 'default' && message.messageId ? userId : undefined,
+        threadId: lessonId === 'default' && message.messageId ? threadIdRef.current || undefined : undefined,
+        messageId: lessonId === 'default' ? message.messageId : undefined,
+        lessonId,
+        cacheScope: message.mediaCacheScope || '',
+        uiMessageId: message.id,
+      },
     )
   }
 
@@ -2071,10 +2141,18 @@ function App() {
     teachingStateRef.current = result.teaching_state
     setPipelineTimings(result.timings || null)
     setMediaError(result.media_error || '')
+    const responseHasVideo = (result.media_segments || []).some(
+      (segment) => segment.video_job !== null || Boolean(segment.video_url),
+    ) || Boolean(result.video_job)
     setMediaRetry(result.media_error ? {
       text: result.reply_text,
       emotion: result.emotion,
       speechRate: result.speech_rate,
+      userId: lessonId === 'default' && result.message_id ? userId : undefined,
+      threadId: lessonId === 'default' && result.message_id ? result.thread_id : undefined,
+      messageId: lessonId === 'default' ? result.message_id || undefined : undefined,
+      lessonId,
+      cacheScope: result.media_cache_scope || '',
     } : null)
     setMessages((items) => [
       ...items,
@@ -2085,6 +2163,10 @@ function App() {
         time: now(),
         emotion: result.emotion,
         sources: result.sources || [],
+        messageId: result.message_id || undefined,
+        speechRate: result.speech_rate,
+        mediaCacheScope: result.media_cache_scope || '',
+        hasVideo: responseHasVideo,
       },
     ])
     clearPreparedVideos()
@@ -2640,7 +2722,9 @@ function App() {
                     title={worker === 'online' ? '先选中部分文字可只生成选中内容；未选择时生成整条回复' : '请先启动本地或远程 FLOAT 服务'}
                     onClick={() => void generateMessageVideo(message)}
                   >
-                    {worker === 'online' ? '生成视频' : 'FLOAT 离线'}
+                    {worker === 'online'
+                      ? message.hasVideo ? '播放视频' : '生成视频'
+                      : 'FLOAT 离线'}
                   </button>
                 )}
                 {message.sources && message.sources.length > 0 && (

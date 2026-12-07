@@ -30,6 +30,8 @@
 
 场景创建后有两种内容入口：“智能对话”由 Agent、知识库和联网能力生成回答；“台词创作”完全使用用户输入的文字，不调用文本大模型，直接进入 TTS 与 FLOAT。智能对话提供“按需生成”和“自动视频”两档：前者先显示文字，可选择任意 AI 回复的整条或局部内容生成；后者为每次回复生成视频。FLOAT 离线时按需模式自然作为纯文本模式使用。两种内容入口共用人物形象、音色、分段队列、播放和视频导出能力。多段视频由本机 FFmpeg 合并为一个可下载的 MP4。
 
+智能对话视频按会话和回复持久化到本机，历史窗口恢复后会先检查人物、文本、音色、语速及 FLOAT 配置完全一致的已有结果，命中时不再调用 TTS/FLOAT。删除历史窗口会级联删除该窗口的媒体目录。固定课程继续使用独立的确定性课程缓存，固定课程回复优先读取该缓存，且课程缓存不会随历史窗口删除。
+
 ## 旧版恢复
 
 本次升级前的源代码状态：
@@ -58,7 +60,7 @@ git -c safe.directory=G:/Hallo/virtual-teacher switch feature/general-avatar-pla
 
 ## 分角色语音
 
-同一个TTS适配器按请求切换系统音色和自然语言表达指令：教师默认 `Cherry`，护士默认 `Serena`，招生讲解员默认 `Maia`。可分别通过 `VT_QWEN_TTS_VOICE`、`VT_QWEN_TTS_NURSE_VOICE` 和 `VT_QWEN_TTS_JIANGNAN_VOICE` 覆盖；护士语速略慢，招生讲解员略快。
+同一个TTS适配器按请求切换系统音色和自然语言表达指令：教师默认 `xieshurou_v3.1`，护士默认 `wenhuaiqing_v3.1`，招生讲解员默认 `yuxiaoyun_v3.1`。可分别通过 `VT_QWEN_TTS_VOICE`、`VT_QWEN_TTS_NURSE_VOICE` 和 `VT_QWEN_TTS_JIANGNAN_VOICE` 覆盖；护士语速略慢，招生讲解员略快。
 
 ## 当前边界
 

@@ -117,8 +117,8 @@ class QwenTTSTests(unittest.TestCase):
             tts = QwenTTS(
                 base_url="https://example.test/api/v1",
                 api_key="sk-secret",
-                model="qwen3-tts-instruct-flash",
-                voice="Cherry",
+                model="qwen-audio-3.1-tts-flash",
+                voice="xieshurou_v3.1",
                 output_dir=Path(directory),
                 session=session,
             )
@@ -126,7 +126,7 @@ class QwenTTSTests(unittest.TestCase):
                 "回答正确",
                 emotion="happy",
                 speech_rate=0.8,
-                voice="Serena",
+                voice="wenhuaiqing_v3.1",
                 persona_instruction="使用温和沉稳的护士口吻。",
             )
 
@@ -137,9 +137,14 @@ class QwenTTSTests(unittest.TestCase):
                 session.last_post[1]["headers"]["Authorization"], "Bearer sk-secret"
             )
             request_input = session.last_post[1]["json"]["input"]
-            self.assertEqual(request_input["voice"], "Serena")
-            self.assertIn("护士口吻", request_input["instructions"])
-            self.assertEqual(result.voice, "Serena")
+            self.assertEqual(request_input["voice"], "wenhuaiqing_v3.1")
+            self.assertIn("护士口吻", request_input["instruction"])
+            self.assertEqual(request_input["language_hints"], ["zh"])
+            self.assertEqual(
+                session.last_post[0],
+                "https://example.test/api/v1/services/audio/tts/SpeechSynthesizer",
+            )
+            self.assertEqual(result.voice, "wenhuaiqing_v3.1")
 
 
 class FloatWorkerClientTests(unittest.TestCase):

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import os
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -54,7 +58,7 @@ from app.personas import (
     save_persona_avatar,
 )
 from app.rag import RAG_BACKEND, TextbookRAGStore, format_retrieval_context
-from app.speech_text import prepare_speech_text
+from app.speech_text import PRONUNCIATION_LEXICON_VERSION, prepare_speech_text
 from app.scene_knowledge import SceneKnowledgeStore
 from app.text_segmentation import segment_for_avatar
 from app.web_retrieval import OfficialWebRetriever, format_web_context
@@ -90,6 +94,8 @@ class ChatResponse(BaseModel):
     media_error: str | None = None
     sources: list[dict] = Field(default_factory=list)
     retrieval: dict | None = None
+    message_id: int | None = None
+    media_cache_scope: str = ""
 
 
 class MediaRequest(BaseModel):
@@ -98,6 +104,11 @@ class MediaRequest(BaseModel):
     speech_rate: float = Field(default=1.0, ge=0.6, le=1.4)
     render_video: bool = True
     persona_id: str = "teacher"
+    user_id: str | None = Field(default=None, min_length=1, max_length=100)
+    thread_id: str | None = Field(default=None, min_length=1, max_length=100)
+    message_id: int | None = Field(default=None, ge=1)
+    lesson_id: str = Field(default="default", min_length=1, max_length=200)
+    cache_scope: str = Field(default="", max_length=300)
 
 
 class MediaResponse(BaseModel):
@@ -125,6 +136,8 @@ class ConversationMessage(BaseModel):
     role: Literal["user", "assistant"]
     text: str
     emotion: str | None = None
+    speech_rate: float = 1.0
+    has_video: bool = False
     created_at: str
 
 
@@ -198,7 +211,10 @@ class PersonaCreateRequest(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.settings = Settings.from_env()
-    configure_persona_store(app.state.settings.data_dir)
+    configure_persona_store(
+        app.state.settings.data_dir,
+        app.state.settings.project_root / "assets" / "persona-presets",
+    )
     app.state.runtime = build_runtime(app.state.settings)
     app.state.conversations = SQLiteConversationStore(
         app.state.settings.conversation_db
@@ -250,7 +266,7 @@ async def lifespan(app: FastAPI):
     app.state.runtime.close()
 
 
-app = FastAPI(title="Virtual Avatar Agent Platform", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Virtual Avatar Agent Platform", version="2.1.0", lifespan=lifespan)
 app.include_router(asr_router)
 
 
@@ -310,6 +326,196 @@ def _video_export_root(settings: Settings) -> Path:
     path = (settings.project_root / "outputs" / "exports").resolve()
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _conversation_media_root(settings: Settings) -> Path:
+    path = (settings.project_root / "outputs" / "conversations").resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _conversation_thread_directory(settings: Settings, thread_id: str) -> Path:
+    normalized = re.sub(r"[^0-9A-Za-z_-]+", "-", thread_id).strip("-_")
+    if not normalized or len(normalized) > 100:
+        normalized = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
+    root = _conversation_media_root(settings)
+    path = (root / normalized).resolve()
+    path.relative_to(root)
+    return path
+
+
+def _conversation_media_key(
+    *,
+    settings: Settings,
+    text: str,
+    emotion: str,
+    speech_rate: float,
+    persona_id: str,
+    tts_voice: str,
+    tts_instruction: str,
+    reference_image: Path,
+) -> str:
+    try:
+        reference_stat = reference_image.resolve().stat()
+        reference_fingerprint = {
+            "path": str(reference_image.resolve()),
+            "size": reference_stat.st_size,
+            "mtime_ns": reference_stat.st_mtime_ns,
+        }
+    except OSError:
+        reference_fingerprint = {"path": str(reference_image.resolve()), "missing": True}
+    payload = {
+        "version": 2,
+        "pronunciation_lexicon": PRONUNCIATION_LEXICON_VERSION,
+        "text": text.strip(),
+        "emotion": emotion,
+        "speech_rate": round(float(speech_rate), 3),
+        "persona_id": persona_id,
+        "tts_model": settings.qwen_tts_model,
+        "tts_voice": tts_voice,
+        "tts_instruction": tts_instruction.strip(),
+        "float_no_crop": settings.float_no_crop,
+        "segment_max_chars": settings.avatar_segment_max_chars,
+        "reference_image": reference_fingerprint,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _conversation_media_path(settings: Settings, row: dict) -> Path | None:
+    relative_path = str(row.get("relative_path") or "").strip()
+    if not relative_path:
+        return None
+    root = _conversation_media_root(settings)
+    path = (root / relative_path).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return None
+    return path if path.is_file() and path.suffix.lower() == ".mp4" else None
+
+
+def _conversation_media_destination(settings: Settings, row: dict) -> tuple[Path, str]:
+    thread_root = _conversation_thread_directory(settings, str(row["thread_id"]))
+    message_root = (thread_root / str(int(row["message_id"]))).resolve()
+    message_root.relative_to(thread_root)
+    message_root.mkdir(parents=True, exist_ok=True)
+    destination = (message_root / f"{row['media_token']}.mp4").resolve()
+    destination.relative_to(message_root)
+    relative_path = destination.relative_to(_conversation_media_root(settings)).as_posix()
+    return destination, relative_path
+
+
+def _delete_conversation_media_files(settings: Settings, thread_id: str) -> None:
+    root = _conversation_media_root(settings)
+    target = _conversation_thread_directory(settings, thread_id)
+    target.relative_to(root)
+    if target.is_dir():
+        shutil.rmtree(target)
+
+
+async def _persist_conversation_job_video(
+    request: Request, job_id: str, source: Path
+) -> Path | None:
+    conversations = getattr(request.app.state, "conversations", None)
+    if conversations is None:
+        return None
+    row = conversations.media_by_job(job_id)
+    if row is None:
+        return None
+    destination, relative_path = _conversation_media_destination(
+        request.app.state.settings, row
+    )
+    if not destination.is_file():
+        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            await asyncio.to_thread(shutil.copy2, source, temporary)
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+    conversations.mark_media_completed(job_id, relative_path)
+    return destination
+
+
+async def _existing_conversation_media(
+    *,
+    request: Request,
+    payload: MediaRequest,
+    media_key: str,
+) -> list[dict] | None:
+    if not payload.user_id or not payload.thread_id or payload.message_id is None:
+        return None
+    conversations = request.app.state.conversations
+    if not conversations.owns_message(
+        payload.user_id, payload.thread_id, payload.message_id
+    ):
+        raise HTTPException(status_code=404, detail="没有找到对应的历史回复")
+    rows = conversations.media_generation(payload.message_id, media_key)
+    expected_segments = segment_for_avatar(
+        payload.text,
+        max_chars=request.app.state.settings.avatar_segment_max_chars,
+    )
+    if not rows or len(rows) != len(expected_segments):
+        return None
+
+    restored: list[dict] = []
+    for row, segment_text in zip(rows, expected_segments):
+        path = _conversation_media_path(request.app.state.settings, row)
+        if path is not None:
+            restored.append(
+                {
+                    "index": int(row["segment_index"]),
+                    "text": segment_text,
+                    "speech_text": prepare_speech_text(segment_text),
+                    "characters": len(segment_text),
+                    "over_soft_limit": (
+                        len(segment_text)
+                        > request.app.state.settings.avatar_segment_max_chars
+                    ),
+                    "audio": None,
+                    "audio_duration_seconds": 0.0,
+                    "video_job": None,
+                    "video_url": f"/v1/conversation-media/{row['media_token']}",
+                    "cache_hit": True,
+                }
+            )
+            continue
+
+        job_id = str(row.get("job_id") or "").strip()
+        if not job_id:
+            conversations.delete_media_generation(payload.message_id, media_key)
+            return None
+        if request.app.state.float_client is None:
+            request.app.state.float_client = build_float_client(request.app.state.settings)
+        try:
+            job = await asyncio.to_thread(
+                request.app.state.float_client.get_job, job_id
+            )
+        except Exception:
+            conversations.delete_media_generation(payload.message_id, media_key)
+            return None
+        if job.status == "failed":
+            conversations.delete_media_generation(payload.message_id, media_key)
+            return None
+        restored.append(
+            {
+                "index": int(row["segment_index"]),
+                "text": segment_text,
+                "speech_text": prepare_speech_text(segment_text),
+                "characters": len(segment_text),
+                "over_soft_limit": (
+                    len(segment_text)
+                    > request.app.state.settings.avatar_segment_max_chars
+                ),
+                "audio": None,
+                "audio_duration_seconds": 0.0,
+                "video_job": _public_video_job(job),
+                "video_url": None,
+                "cache_hit": True,
+            }
+        )
+    return restored
 
 
 async def _local_video_for_job(request: Request, job_id: str) -> Path:
@@ -1104,6 +1310,22 @@ def delete_thread(thread_id: str, user_id: str, request: Request) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if conversation is not None:
+        try:
+            for media in conversations.media_for_thread(user_id, thread_id):
+                job_id = str(media.get("job_id") or "").strip()
+                if job_id:
+                    try:
+                        _downloaded_video_path(
+                            request.app.state.settings, job_id
+                        ).unlink(missing_ok=True)
+                    except HTTPException:
+                        pass
+            _delete_conversation_media_files(request.app.state.settings, thread_id)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"对话视频删除失败，已保留历史窗口：{exc}",
+            ) from exc
         conversations.delete_session(user_id, thread_id)
     return {"deleted": True, "thread_id": thread_id}
 
@@ -1324,8 +1546,24 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
         "segments": [],
     }
     media_error = None
+    cache_scope = str(result.get("media_cache_scope", "")).strip()
+    resolved_reference_image: Path | None = None
     if payload.synthesize_audio or payload.render_video:
-        cache_scope = str(result.get("media_cache_scope", "")).strip()
+        resolved_reference_image = persona_reference_image(
+            persona,
+            Path(getattr(request.app.state.settings, "project_root", Path.cwd())),
+            Path(
+                getattr(
+                    request.app.state.settings,
+                    "float_reference_image",
+                    getattr(
+                        request.app.state.settings,
+                        "avatar_reference_image",
+                        Path.cwd() / "teacher.png",
+                    ),
+                )
+            ),
+        )
         media_segments, media_timings, media_error = await _build_media_segments(
             request=request,
             text=result["response_text"],
@@ -1334,21 +1572,7 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             synthesize_audio=payload.synthesize_audio,
             render_video=payload.render_video,
             cache_scope=cache_scope,
-            reference_image=persona_reference_image(
-                persona,
-                Path(getattr(request.app.state.settings, "project_root", Path.cwd())),
-                Path(
-                    getattr(
-                        request.app.state.settings,
-                        "float_reference_image",
-                        getattr(
-                            request.app.state.settings,
-                            "avatar_reference_image",
-                            Path.cwd() / "teacher.png",
-                        ),
-                    )
-                ),
-            ),
+            reference_image=resolved_reference_image,
             tts_voice=_persona_tts_voice(
                 request.app.state.settings, persona.persona_id
             ),
@@ -1412,6 +1636,7 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             "allowed_web_domains": list(persona.allowed_web_domains),
             "official_pages": len(web_results),
         },
+        media_cache_scope=cache_scope,
     )
     if conversations is not None and payload.lesson_id == "default":
         visible_user_text = (
@@ -1419,15 +1644,36 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             if payload.lesson_action in {"user", "question", "answer", "dynamic_start"}
             else None
         )
-        conversations.record_turn(
+        assistant_message_id = conversations.record_turn(
             user_id=payload.user_id,
             thread_id=thread_id,
             user_text=visible_user_text,
             assistant_text=result["response_text"],
             emotion=result["emotion"],
             teaching_state=teaching_state,
+            speech_rate=effective_speech_rate,
             persona_id=persona.persona_id,
         )
+        response.message_id = assistant_message_id
+        if payload.render_video and media_segments and resolved_reference_image is not None:
+            conversation_media_key = _conversation_media_key(
+                settings=request.app.state.settings,
+                text=result["response_text"],
+                emotion=result["emotion"],
+                speech_rate=effective_speech_rate,
+                persona_id=persona.persona_id,
+                tts_voice=_persona_tts_voice(
+                    request.app.state.settings, persona.persona_id
+                ),
+                tts_instruction=persona.tts_instruction,
+                reference_image=resolved_reference_image,
+            )
+            conversations.register_media_jobs(
+                thread_id=thread_id,
+                message_id=assistant_message_id,
+                media_key=conversation_media_key,
+                segments=media_segments,
+            )
     _record_pipeline_event(
         request,
         "chat_response",
@@ -1443,12 +1689,96 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
 
 @app.post("/v1/media", response_model=MediaResponse)
 async def retry_media(payload: MediaRequest, request: Request) -> MediaResponse:
-    """Regenerate media from an existing reply without invoking LangGraph/LLM."""
+    """Reuse or generate media for an existing reply without invoking the LLM."""
     request_started = time.perf_counter()
     try:
         persona = get_persona(payload.persona_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    conversation_fields = (
+        payload.user_id,
+        payload.thread_id,
+        payload.message_id,
+    )
+    if any(value is not None for value in conversation_fields) and not all(
+        value is not None for value in conversation_fields
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="历史对话视频需要同时提供 user_id、thread_id 和 message_id",
+        )
+
+    settings = request.app.state.settings
+    reference_image = persona_reference_image(
+        persona,
+        Path(getattr(settings, "project_root", Path.cwd())),
+        Path(
+            getattr(
+                settings,
+                "float_reference_image",
+                getattr(settings, "avatar_reference_image", Path.cwd() / "teacher.png"),
+            )
+        ),
+    )
+    tts_voice = _persona_tts_voice(settings, persona.persona_id)
+
+    # Fixed-course media has its own immutable cache. It must never be written
+    # into, or deleted with, a free-chat conversation directory.
+    is_fixed_course = payload.lesson_id != "default"
+    conversation_media_key = ""
+    if all(value is not None for value in conversation_fields):
+        if is_fixed_course:
+            raise HTTPException(
+                status_code=400,
+                detail="固定课程缓存不能绑定到普通历史会话",
+            )
+        conversation_media_key = _conversation_media_key(
+            settings=settings,
+            text=payload.text,
+            emotion=payload.emotion,
+            speech_rate=payload.speech_rate,
+            persona_id=persona.persona_id,
+            tts_voice=tts_voice,
+            tts_instruction=persona.tts_instruction,
+            reference_image=reference_image,
+        )
+        restored = await _existing_conversation_media(
+            request=request,
+            payload=payload,
+            media_key=conversation_media_key,
+        )
+        if restored is not None:
+            timings = {
+                "segment_count": len(restored),
+                "cache_hits": len(restored),
+                "tts_ms": 0.0,
+                "float_submit_ms": 0.0,
+                "audio_seconds": 0.0,
+                "segments": [
+                    {
+                        "index": int(segment["index"]),
+                        "cache_hit": True,
+                        "tts_ms": 0.0,
+                        "float_submit_ms": 0.0,
+                        "audio_seconds": 0.0,
+                    }
+                    for segment in restored
+                ],
+                "graph_ms": 0.0,
+                "request_ms": _elapsed_ms(request_started),
+            }
+            _record_pipeline_event(
+                request,
+                "media_reuse",
+                thread_id=payload.thread_id,
+                message_id=payload.message_id,
+                render_video=payload.render_video,
+                cache_hits=len(restored),
+                timings=timings,
+            )
+            return MediaResponse(media_segments=restored, timings=timings)
+
     segments, timings, media_error = await _build_media_segments(
         request=request,
         text=payload.text,
@@ -1456,31 +1786,27 @@ async def retry_media(payload: MediaRequest, request: Request) -> MediaResponse:
         speech_rate=payload.speech_rate,
         synthesize_audio=False,
         render_video=payload.render_video,
-        reference_image=persona_reference_image(
-            persona,
-            Path(getattr(request.app.state.settings, "project_root", Path.cwd())),
-            Path(
-                getattr(
-                    request.app.state.settings,
-                    "float_reference_image",
-                    getattr(
-                        request.app.state.settings,
-                        "avatar_reference_image",
-                        Path.cwd() / "teacher.png",
-                    ),
-                )
-            ),
-        ),
-        tts_voice=_persona_tts_voice(
-            request.app.state.settings, persona.persona_id
-        ),
+        cache_scope=payload.cache_scope if is_fixed_course else "",
+        reference_image=reference_image,
+        tts_voice=tts_voice,
         tts_instruction=persona.tts_instruction,
     )
+    if conversation_media_key and payload.thread_id and payload.message_id is not None:
+        request.app.state.conversations.register_media_jobs(
+            thread_id=payload.thread_id,
+            message_id=payload.message_id,
+            media_key=conversation_media_key,
+            segments=segments,
+        )
     timings["graph_ms"] = 0.0
     timings["request_ms"] = _elapsed_ms(request_started)
     _record_pipeline_event(
         request,
         "media_retry",
+        thread_id=payload.thread_id,
+        message_id=payload.message_id,
+        lesson_id=payload.lesson_id,
+        fixed_course_cache=bool(is_fixed_course),
         render_video=payload.render_video,
         media_error=bool(media_error),
         timings=timings,
@@ -1590,19 +1916,41 @@ async def get_video_job(job_id: str, request: Request) -> dict:
 @app.get("/v1/video-jobs/{job_id}/media")
 async def get_video_media(job_id: str, request: Request) -> FileResponse:
     path = await _local_video_for_job(request, job_id)
+    conversation_path = await _persist_conversation_job_video(
+        request, job_id, path
+    )
     cache_jobs = getattr(request.app.state, "course_media_jobs", {})
     cache_id = cache_jobs.get(job_id)
     course_cache = getattr(request.app.state, "course_media_cache", None)
+    course_path = None
     if cache_id and course_cache is not None:
         try:
-            course_cache.store(cache_id, path)
+            course_path = course_cache.store(cache_id, path)
         except OSError:
             # A cache write failure must not prevent delivery of a completed
             # FLOAT result. The next request can render it again.
             pass
         else:
             cache_jobs.pop(job_id, None)
+    persistent_path = conversation_path or course_path
+    if persistent_path is not None:
+        if path.resolve() != persistent_path.resolve():
+            path.unlink(missing_ok=True)
+        return FileResponse(persistent_path, media_type="video/mp4")
     return FileResponse(path, media_type="video/mp4")
+
+
+@app.get("/v1/conversation-media/{media_token}")
+def get_conversation_media(media_token: str, request: Request) -> FileResponse:
+    if not re.fullmatch(r"[0-9a-f]{64}", media_token):
+        raise HTTPException(status_code=400, detail="无效的对话视频标识")
+    row = request.app.state.conversations.media_by_token(media_token)
+    if row is None:
+        raise HTTPException(status_code=404, detail="对话视频不存在")
+    path = _conversation_media_path(request.app.state.settings, row)
+    if path is None:
+        raise HTTPException(status_code=404, detail="对话视频文件不存在")
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
 @app.get("/v1/course-media/{cache_id}")
