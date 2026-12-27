@@ -18,6 +18,13 @@
 *界面中的人物均为演示用 AI 生成虚构形象，不是真实教师、护士或学校工作人员。素材说明见
 [展示素材](assets/README.md)。本仓库不包含图像生成模型权重。*
 
+## 演示视频
+
+| 平台完整演示 · 1 分 59 秒 | 林老师讲解片段 · 约 9 秒 |
+| :--- | :--- |
+| [![平台演示视频封面](docs/assets/demos/platform-preview.jpg)](docs/assets/demos/platform-demo-v2.2.mp4) | [![林老师讲解视频封面](docs/assets/demos/teacher-preview.jpg)](docs/assets/demos/teacher-demo.mp4) |
+| 带中文旁白，展示角色切换、场景知识库、访客展示端和虚拟人视频回答。[下载 MP4](docs/assets/demos/platform-demo-v2.2.mp4?raw=true) | 展示 FLOAT 生成的口型、面部动作和语音效果。[下载 MP4](docs/assets/demos/teacher-demo.mp4?raw=true) |
+
 ## 可以做什么
 
 - **自由问答**：历史会话恢复、同会话上下文、用户偏好；支持动态连续讲授和暂停后提问。
