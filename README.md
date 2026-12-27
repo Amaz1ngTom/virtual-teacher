@@ -20,10 +20,19 @@
 
 ## 演示视频
 
-| 平台完整演示 · 1 分 59 秒 | 林老师讲解片段 · 约 9 秒 |
-| :--- | :--- |
-| [![平台演示视频封面](docs/assets/demos/platform-preview.jpg)](docs/assets/demos/platform-demo-v2.2.mp4) | [![林老师讲解视频封面](docs/assets/demos/teacher-preview.jpg)](docs/assets/demos/teacher-demo.mp4) |
-| 带中文旁白，展示角色切换、场景知识库、访客展示端和虚拟人视频回答。[下载 MP4](docs/assets/demos/platform-demo-v2.2.mp4?raw=true) | 展示 FLOAT 生成的口型、面部动作和语音效果。[下载 MP4](docs/assets/demos/teacher-demo.mp4?raw=true) |
+### 平台完整演示 · 1 分 59 秒
+
+带中文旁白，展示角色切换、场景知识库、访客展示端和虚拟人视频回答。
+
+https://github.com/user-attachments/assets/f97a422c-e064-4b7e-9ed8-da69325640a8
+
+### 林老师讲解片段 · 约 9 秒
+
+展示 FLOAT 生成的口型、面部动作和语音效果。
+
+https://github.com/user-attachments/assets/3ac20a0f-cd2c-46b5-b1ba-30dc158f21b8
+
+原始文件：[平台完整演示 MP4](docs/assets/demos/platform-demo-v2.2.mp4?raw=true) · [林老师讲解 MP4](docs/assets/demos/teacher-demo.mp4?raw=true)
 
 ## 可以做什么
 
